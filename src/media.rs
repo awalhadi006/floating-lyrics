@@ -45,7 +45,7 @@ pub fn is_target_app(app_id: &str, apps: &[String]) -> bool {
 }
 
 fn span_ms(t: windows::Foundation::TimeSpan) -> u64 {
-    (t.Duration.max(0) / 10_000) as u64
+    (t.duration.max(0) / 10_000) as u64
 }
 
 fn pick_session(manager: &Manager, apps: &[String]) -> Option<Session> {
@@ -56,7 +56,7 @@ fn pick_session(manager: &Manager, apps: &[String]) -> Option<Session> {
         let Ok(s) = sessions.GetAt(i) else { continue };
         let app = s
             .SourceAppUserModelId()
-            .map(|h| h.to_string())
+            .map(|h| h.to_string_lossy())
             .unwrap_or_default();
         if !is_target_app(&app, apps) {
             continue;
@@ -65,7 +65,7 @@ fn pick_session(manager: &Manager, apps: &[String]) -> Option<Session> {
             .GetPlaybackInfo()
             .ok()
             .and_then(|i| i.PlaybackStatus().ok())
-            == Some(Status::PLAYING);
+            == Some(Status::Playing);
         if playing {
             return Some(s);
         }
@@ -77,7 +77,7 @@ fn pick_session(manager: &Manager, apps: &[String]) -> Option<Session> {
 }
 
 fn hstr(r: windows::core::Result<windows::core::HSTRING>) -> String {
-    r.map(|h| h.to_string()).unwrap_or_default()
+    r.map(|h| h.to_string_lossy()).unwrap_or_default()
 }
 
 fn read_snapshot(manager: &Manager, apps: &[String]) -> Snapshot {
@@ -86,13 +86,13 @@ fn read_snapshot(manager: &Manager, apps: &[String]) -> Snapshot {
     };
     let app_id = s
         .SourceAppUserModelId()
-        .map(|h| h.to_string())
+        .map(|h| h.to_string_lossy())
         .unwrap_or_default();
 
     let (title, artist, album) = match s
         .TryGetMediaPropertiesAsync()
         .ok()
-        .and_then(|op| op.get().ok())
+        .and_then(|op| op.join().ok())
     {
         Some(p) => (hstr(p.Title()), hstr(p.Artist()), hstr(p.AlbumTitle())),
         None => (String::new(), String::new(), String::new()),
@@ -121,7 +121,7 @@ fn read_snapshot(manager: &Manager, apps: &[String]) -> Snapshot {
         .GetPlaybackInfo()
         .ok()
         .and_then(|i| i.PlaybackStatus().ok())
-        == Some(Status::PLAYING);
+        == Some(Status::Playing);
 
     Snapshot {
         title,
@@ -137,12 +137,17 @@ fn read_snapshot(manager: &Manager, apps: &[String]) -> Snapshot {
 
 /// Selisih "sekarang" dengan waktu laporan timeline, dalam detik (0..5).
 fn freshness(updated: windows::Foundation::DateTime) -> Duration {
+    // Sesi yang tidak melaporkan LastUpdatedTime (0) jangan dikompensasi:
+    // menganggapnya basi 5 detik akan membuat jam lirik lari dua kali lipat.
+    if updated.universal_time <= 0 {
+        return Duration::ZERO;
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
     // DateTime = 100ns ticks sejak 1601-01-01.
-    let reported = updated.UniversalTime as f64 / 10_000_000.0 - 11_644_473_600.0;
+    let reported = updated.universal_time as f64 / 10_000_000.0 - 11_644_473_600.0;
     let stale = (now - reported).clamp(0.0, 5.0);
     Duration::from_secs_f64(stale)
 }
@@ -158,7 +163,7 @@ fn apply(manager: &Manager, apps: &[String], cmd: Command) {
         Command::Forward10 => s.TryFastForwardAsync(),
     };
     if let Ok(op) = op {
-        let _ = op.get();
+        let _ = op.join();
     }
 }
 
@@ -167,7 +172,7 @@ pub fn spawn(tx: Sender<Snapshot>, rx: Receiver<Command>, apps: Vec<String>) -> 
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        let mut manager = Manager::RequestAsync().ok().and_then(|op| op.get().ok());
+        let mut manager = Manager::RequestAsync().ok().and_then(|op| op.join().ok());
         loop {
             while let Ok(cmd) = rx.try_recv() {
                 if let Some(m) = manager.as_ref() {
@@ -175,7 +180,7 @@ pub fn spawn(tx: Sender<Snapshot>, rx: Receiver<Command>, apps: Vec<String>) -> 
                 }
             }
             if manager.is_none() {
-                manager = Manager::RequestAsync().ok().and_then(|op| op.get().ok());
+                manager = Manager::RequestAsync().ok().and_then(|op| op.join().ok());
             }
             let snap = match manager.as_ref() {
                 Some(m) => read_snapshot(m, &apps),

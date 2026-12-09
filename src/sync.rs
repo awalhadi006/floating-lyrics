@@ -71,9 +71,10 @@ impl PlayClock {
         let corrected = if diff > Duration::from_secs(1) || self.anchor.is_none() {
             pos_ref
         } else {
-            // Koreksi halus 10% supaya lirik tidak melompat.
-            let delta = pos_ref.saturating_sub(current);
-            current.saturating_add(delta / 10)
+            // Koreksi halus 10% supaya lirik tidak melompat (dua arah).
+            let cur = current.as_millis() as i64;
+            let target = pos_ref.as_millis() as i64;
+            Duration::from_millis((cur + (target - cur) / 10).max(0) as u64)
         };
 
         self.pos_ref = corrected;

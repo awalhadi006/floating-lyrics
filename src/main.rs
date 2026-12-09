@@ -268,7 +268,14 @@ impl App {
         if rect.height() < 10.0 {
             return;
         }
-        let color = self.cfg.color();
+        let base = self.cfg.color();
+        let op = self.cfg.opacity.clamp(0.1, 1.0);
+        let color = Color32::from_rgba_unmultiplied(
+            base.r(),
+            base.g(),
+            base.b(),
+            (255.0 * op) as u8,
+        );
 
         let guard = self.lyrics.load();
         let loaded: Option<&Lyrics> = guard.as_ref().as_ref();
@@ -290,7 +297,7 @@ impl App {
                     };
                     format!("♪ {}{}", self.current.as_ref().map(|k| k.title.clone()).unwrap_or_default(), artist)
                 } else {
-                    "♪".to_string()
+                    "♪ waiting for media…".to_string()
                 };
                 (fallback, None)
             }
@@ -299,7 +306,7 @@ impl App {
         let max_w = (rect.width() - 24.0).max(40.0);
         let mut size = self.cfg.font_size;
         while size > 24.0
-            && ui.ctx().fonts(|f| {
+            && ui.ctx().fonts_mut(|f| {
                 f.layout_no_wrap(cur.clone(), FontId::proportional(size), color)
                     .size()
                     .x
@@ -316,7 +323,12 @@ impl App {
         self.draw_text(ui, egui::pos2(center.x, first_y), size, &cur, color);
         if two {
             if let Some(n) = next {
-                let dim = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 190);
+                let dim = Color32::from_rgba_unmultiplied(
+                    color.r(),
+                    color.g(),
+                    color.b(),
+                    (color.a() as f32 * 0.75) as u8,
+                );
                 self.draw_text(ui, egui::pos2(center.x, first_y + line_h), size, &n, dim);
             }
         }
@@ -325,10 +337,13 @@ impl App {
     fn context_menu(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.pointer.secondary_clicked()) {
             self.menu = ctx.input(|i| i.pointer.interact_pos());
+            if self.menu.is_some() {
+                hit::set_passthrough(false);
+            }
         }
         let Some(pos) = self.menu else { return };
 
-        egui::Area::new(egui::Id::new("ctx-menu"))
+        egui::Area::new(egui::Id::unique("ctx-menu"))
             .fixed_pos(pos)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -397,24 +412,46 @@ impl eframe::App for App {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         while let Ok(s) = self.rx.try_recv() {
-            self.on_snapshot(ctx, s);
+            self.on_snapshot(&ctx, s);
         }
         hit::set_toolbar_height(TOOLBAR_H as i32);
+        // Menu terbuka = jendela harus menerima klik walau click-through aktif.
+        hit::set_passthrough(self.cfg.click_through && self.menu.is_none());
+
+        // Simpan geometri di memori tiap frame; ditulis ke disk saat app ditutup
+        // (Drop), supaya quit lewat menu ikut tersimpan.
+        if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+            let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+            if !minimized && r.min.x > -10_000.0 {
+                self.cfg.pos = (r.min.x, r.min.y);
+                self.cfg.width = r.width();
+                self.cfg.height = r.height();
+            }
+        }
 
         if !self.hidden {
-            let alpha = (self.cfg.background_alpha.clamp(0.0, 1.0) * 255.0) as u8;
+            let alpha =
+                (self.cfg.background_alpha.clamp(0.0, 1.0) * self.cfg.opacity.clamp(0.1, 1.0) * 255.0)
+                    as u8;
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(Color32::from_black_alpha(alpha)))
-                .show(ctx, |ui| {
-                    self.toolbar(ui, ctx);
+                .show(ui, |ui| {
+                    self.toolbar(ui, &ctx);
                     self.lyrics_ui(ui);
                 });
-            self.context_menu(ctx);
+            self.context_menu(&ctx);
         }
 
         let wait = if self.snap.playing { 16 } else { 250 };
         ctx.request_repaint_after(Duration::from_millis(wait));
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.cfg.save();
     }
 }

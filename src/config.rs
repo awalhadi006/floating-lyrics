@@ -28,7 +28,7 @@ impl Default for Config {
             offset_ms: 0,
             width: 720.0,
             height: 150.0,
-            pos: (600.0, 880.0),
+            pos: (200.0, 200.0),
             lines_shown: 2,
             click_through: false,
             apps: vec![

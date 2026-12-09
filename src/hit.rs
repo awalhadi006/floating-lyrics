@@ -1,9 +1,8 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DefSubclassProc, GetWindowRect, SetWindowSubclass, WM_NCHITTEST,
-};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, WM_NCHITTEST};
 
 static PASSTHROUGH: AtomicBool = AtomicBool::new(false);
 static TOOLBAR_H: AtomicI32 = AtomicI32::new(32);
@@ -28,7 +27,7 @@ unsafe extern "system" fn subclass_proc(
         let raw = lparam.0 as u32;
         let y = ((raw >> 16) & 0xFFFF) as u16 as i16 as i32;
         let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_ok()
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
             && y >= rect.top + TOOLBAR_H.load(Ordering::Relaxed)
         {
             // HTTRANSPARENT: klik diteruskan ke window di bawahnya.
