@@ -6,11 +6,23 @@
 
 Membaca metadata dari **SMTC Windows**, mengambil lirik dari **LRCLIB / AMLL**, lalu menampilkannya sebagai overlay transparan *always-on-top*.
 
+<a href="https://github.com/awalhadi006/floating-lyrics/releases/latest">
+  <img src="https://img.shields.io/github/v/release/awalhadi006/floating-lyrics?style=for-the-badge&label=unduh%20exe&color=1f6feb" alt="Unduh">
+</a>
+
+Windows 10/11 64-bit · portable · tanpa install · tanpa compile
+
 ![Tampilan aplikasi](docs/app-window.png)
 
 </div>
 
 ---
+
+## ⬇️ Unduh
+
+Ambil `floating-lyrics.exe` dari [**Releases**](https://github.com/awalhadi006/floating-lyrics/releases/latest), jalankan, selesai. Tidak perlu Rust atau compiler.
+
+> File belum ditandatangani. Kalau SmartScreen muncul: **More info → Run anyway**.
 
 ## ✨ Fitur
 
@@ -31,10 +43,19 @@ Membaca metadata dari **SMTC Windows**, mengambil lirik dari **LRCLIB / AMLL**, 
 ## 📸 Tampilan
 
 <div align="center">
-<img src="docs/screenshot.png" alt="Jendela lirik dan menu" width="760">
+
+<img src="docs/app-window.png" alt="Mode karaoke" width="820">
+
+<em>Mode karaoke — baris aktif menyala, baris berikutnya meredup.</em>
+
 </div>
 
-## 🚀 Build
+| Melayang di atas YouTube | Mode bersih |
+| --- | --- |
+| <img src="docs/screenshot.jpg" alt="Overlay di atas YouTube"> | <img src="docs/clean-mode.jpg" alt="Mode bersih"> |
+| Panel, header, dan footer muncul saat kursor mendekat. | Hanya lirik — tanpa latar, header, atau footer. |
+
+## 🛠️ Build dari sumber (opsional)
 
 Prasyarat (sekali saja):
 
