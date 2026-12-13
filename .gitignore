@@ -1,2 +1,18 @@
-/target
+# Build output
+/target/
+
+# Agent/IDE scratch
 .superpowers/
+
+# Logs & temp
+*.log
+*.tmp
+*.bak
+
+# Arsip desain (duplikat dari folder yang sudah diekstrak)
+design/*.zip
+
+# OS junk
+Thumbs.db
+desktop.ini
+.DS_Store

@@ -1,19 +1,55 @@
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 const UA: &str = "FloatingLyrics/0.1 (local desktop app)";
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Word {
+    /// Waktu mulai kata (absolute, sudah termasuk offset).
+    pub at: Duration,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Line {
     pub at: Duration,
     pub text: String,
+    /// Kata-kata dengan timestamp (TTML/KPOE). Kosong = line-sync saja.
+    pub words: Vec<Word>,
+    /// Romanisasi resmi dari provider TTML (`ttm:role="x-roman"`), bila ada.
+    /// Lebih akurat daripada transliterasi kamus untuk kanji.
+    pub roman: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Lyrics {
     pub lines: Vec<Line>,
+    /// Nama sumber lirik (mis. "Boidu", "AMLL", "LRCLIB", "File .lrc").
+    pub source: String,
+}
+
+/// Hasil lookup lirik untuk satu lagu. `Missing` dan `Failed` sengaja
+/// dibedakan supaya panel bisa menyarankan hal yang tepat.
+#[derive(Debug)]
+pub enum Lookup {
+    Loading,
+    Found(Lyrics),
+    Missing,
+    Failed,
+}
+
+pub fn parse_checked(lrc: &str) -> Option<Lyrics> {
+    let trimmed = lrc.trim_start_matches('\u{feff}').trim();
+    // TTML (dari provider kata-per-kata) punya jalur parser sendiri.
+    if trimmed.starts_with("<tt") || trimmed.starts_with("<?xml") {
+        let l = crate::ttml::parse_ttml(trimmed);
+        return (!l.lines.is_empty()).then_some(l);
+    }
+    let l = parse_lrc(trimmed);
+    (!l.lines.is_empty()).then_some(l)
 }
 
 impl Lyrics {
@@ -21,21 +57,13 @@ impl Lyrics {
         self.lines.is_empty()
     }
 
-    pub fn line_at(&self, pos: Duration) -> Option<(Option<&str>, &str, Option<&str>)> {
-        if self.lines.is_empty() {
-            return None;
-        }
+    /// Indeks baris yang sedang aktif pada `pos`.
+    pub fn index_at(&self, pos: Duration) -> Option<usize> {
         let idx = self.lines.partition_point(|l| l.at <= pos);
-        if idx == 0 {
-            return None;
-        }
-        let i = idx - 1;
-        Some((
-            (i > 0).then(|| self.lines[i - 1].text.as_str()),
-            self.lines[i].text.as_str(),
-            self.lines.get(i + 1).map(|l| l.text.as_str()),
-        ))
+        (idx > 0).then(|| idx - 1)
     }
+
+
 }
 
 pub fn parse_time(tag: &str) -> Option<Duration> {
@@ -83,11 +111,16 @@ pub fn parse_lrc(src: &str) -> Lyrics {
             out.push(Line {
                 at: Duration::from_millis(ms),
                 text: text.to_string(),
+                words: Vec::new(),
+                roman: None,
             });
         }
     }
     out.sort_by_key(|l| l.at);
-    Lyrics { lines: out }
+    Lyrics {
+        lines: out,
+        source: String::new(),
+    }
 }
 
 const NOISE: &[&str] = &[
@@ -162,19 +195,10 @@ pub fn clean_title(raw: &str) -> (String, Option<String>) {
         None => (None, s),
     };
 
-    let artist = artist.map(|a| {
-        let a = a.trim().to_string();
-        if a.to_lowercase().ends_with(" - topic") {
-            a[..a.len() - 8].trim().to_string()
-        } else {
-            a
-        }
-    });
+    let artist = artist.and_then(|a| clean_artist(&a));
 
     title = squash(title.trim_matches(['-', '|', ' ']).trim());
-    let artist = artist
-        .map(|a| squash(&a))
-        .filter(|a| !a.is_empty());
+    let artist = artist.filter(|a| !a.is_empty());
 
     if title.eq_ignore_ascii_case("topic") {
         if let Some(a) = artist {
@@ -187,6 +211,50 @@ pub fn clean_title(raw: &str) -> (String, Option<String>) {
     (title, artist)
 }
 
+/// Bersihkan nama artis SMTC: YouTube Music menaruh "- Topic" sebagai nama
+/// channel auto-generated, bukan bagian nama artis. Kembali `None` kalau
+/// hasilnya kosong atau cuma "Topic".
+pub fn clean_artist(raw: &str) -> Option<String> {
+    let a = raw.trim();
+    if a.is_empty() {
+        return None;
+    }
+    let a = if a.to_lowercase().ends_with(" - topic") {
+        a[..a.len() - 8].trim()
+    } else {
+        a
+    };
+    let a = squash(a);
+    (!a.is_empty() && !a.eq_ignore_ascii_case("topic")).then_some(a)
+}
+
+/// Judul + artis final dari metadata SMTC. Channel lirik di YouTube sering
+/// membalik urutan ("Judul - Artis (Lyrics)"). Kalau segmen kedua cocok dengan
+/// nama artis SMTC, tukar supaya judul dan artis tidak tertukar.
+pub fn parse_track(title_raw: &str, artist_raw: &str) -> (String, String) {
+    let (title, from_title) = clean_title(title_raw);
+    let hint = clean_artist(artist_raw);
+    match (from_title, hint) {
+        (Some(first), Some(hint)) => {
+            if mentions(&hint, &title) && !mentions(&hint, &first) {
+                (first, title)
+            } else {
+                (title, first)
+            }
+        }
+        (Some(first), None) => (title, first),
+        (None, Some(hint)) => (title, hint),
+        (None, None) => (title, String::new()),
+    }
+}
+
+/// Nama artis SMTC menyebut segmen ini? Minimal 3 huruf supaya kata pendek
+/// seperti "the" tidak memicu tebakan.
+fn mentions(hint: &str, seg: &str) -> bool {
+    let seg = seg.trim().to_lowercase();
+    seg.chars().count() >= 3 && hint.to_lowercase().contains(&seg)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Record {
@@ -195,9 +263,64 @@ pub struct Record {
     #[serde(default)]
     pub artist_name: String,
     #[serde(default)]
+    pub album_name: String,
+    #[serde(default)]
     pub duration: f64,
     #[serde(default)]
     pub synced_lyrics: Option<String>,
+    #[serde(default)]
+    pub plain_lyrics: Option<String>,
+    /// Hasil pencarian AMLL; liriknya diambil terpisah berdasarkan id ini.
+    #[serde(default)]
+    pub amll_id: Option<String>,
+}
+
+impl Record {
+    /// Lirik yang bisa dipakai overlay: hanya yang punya timestamp.
+    pub fn synced(&self) -> Option<&str> {
+        self.synced_lyrics
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn plain(&self) -> Option<&str> {
+        self.plain_lyrics
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    /// Bisa dipakai overlay: line-sync (synced) atau karaoke AMLL.
+    pub fn usable(&self) -> bool {
+        self.synced().is_some() || self.amll_id.is_some()
+    }
+
+    /// Baris untuk panel pratinjau: waktu (kosong untuk teks biasa) + teks.
+    pub fn preview(&self) -> Vec<(String, String)> {
+        if self.synced().is_none() && self.amll_id.is_some() {
+            return vec![(String::new(), "Lirik karaoke dari AMLL".into())];
+        }
+        if let Some(lrc) = self.synced() {
+            return parse_lrc(lrc)
+                .lines
+                .into_iter()
+                .map(|l| (fmt_time(l.at), l.text))
+                .collect();
+        }
+        self.plain()
+            .map(|s| {
+                s.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(|l| (String::new(), l.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+fn fmt_time(at: Duration) -> String {
+    let secs = at.as_secs();
+    format!("{:02}:{:02}.{:02}", secs / 60, secs % 60, at.subsec_millis() / 10)
 }
 
 pub fn pick_best(records: &[Record], duration_s: Option<u64>) -> Option<Record> {
@@ -207,13 +330,42 @@ pub fn pick_best(records: &[Record], duration_s: Option<u64>) -> Option<Record> 
         .collect();
     match duration_s {
         None => with_sync.first().map(|r| (*r).clone()),
+        // Durasi paling dekat menang; tidak ada yang persis bukan alasan
+        // mengambil hasil pertama yang kebetulan urut.
         Some(d) => with_sync
             .into_iter()
-            .map(|r| ((r.duration - d as f64).abs(), r))
-            .filter(|(diff, _)| *diff <= 5.0)
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, r)| r.clone()),
+            .min_by(|a, b| {
+                (a.duration - d as f64)
+                    .abs()
+                    .total_cmp(&(b.duration - d as f64).abs())
+            })
+            .cloned(),
     }
+}
+
+/// Urutkan hasil cari: cocok judul dulu, lalu artis, lalu durasi terdekat.
+/// `duration_s` = durasi lagu yang sedang diputar (kalau ada).
+pub fn rank_records(records: &mut [Record], query: &str, duration_s: Option<u64>) {
+    let words: Vec<String> = query
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let hits = |text: &str, words: &[String]| {
+        let low = text.to_lowercase();
+        words.iter().filter(|w| low.contains(w.as_str())).count()
+    };
+    let diff = |r: &Record| match duration_s {
+        Some(d) => (r.duration - d as f64).abs(),
+        None => f64::MAX,
+    };
+    records.sort_by(|a, b| {
+        hits(&b.track_name, &words)
+            .cmp(&hits(&a.track_name, &words))
+            .then_with(|| hits(&b.artist_name, &words).cmp(&hits(&a.artist_name, &words)))
+            .then_with(|| diff(a).total_cmp(&diff(b)))
+            .then_with(|| a.track_name.cmp(&b.track_name))
+    });
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -251,7 +403,9 @@ pub fn cache_path(key: &TrackKey) -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."));
     base.join("floating-lyrics")
         .join("cache")
-        .join(format!("{:016x}.lrc", fnv1a(&key.strkey())))
+        // v2: sumber berprioritas; cache lama (LRCLIB polos tanpa back-vocal)
+        // tidak dipakai lagi.
+        .join(format!("{:016x}.lrc", fnv1a(&format!("v2|{}", key.strkey()))))
 }
 
 fn enc(s: &str) -> String {
@@ -300,24 +454,74 @@ fn request(agent: &ureq::Agent, url: &str) -> Option<(u16, String)> {
     }
 }
 
-fn store_cache(key: &TrackKey, lrc: &str) {
+fn store_cache(key: &TrackKey, lrc: &str, source: &str) {
     let path = cache_path(key);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(path, lrc);
+    let _ = std::fs::write(&path, lrc);
+    if !source.is_empty() {
+        let _ = std::fs::write(path.with_extension("src"), source);
+    }
 }
 
-pub fn fetch_lyrics(key: &TrackKey) -> Option<Lyrics> {
+fn read_cache(key: &TrackKey) -> Option<(String, Option<String>)> {
     let path = cache_path(key);
-    if let Ok(cached) = std::fs::read_to_string(&path) {
-        let l = parse_lrc(&cached);
-        if !l.is_empty() {
-            return Some(l);
-        }
-    }
+    let lrc = std::fs::read_to_string(&path).ok()?;
+    let src = std::fs::read_to_string(path.with_extension("src"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Some((lrc, src))
+}
 
-    let agent = agent();
+/// Respons `/api/get`: satu record (atau 404). Mengembalikan state plus teks
+/// mentah yang perlu disimpan ke cache saat ketemu.
+#[cfg(test)]
+fn lookup_from_get(res: Option<(u16, String)>) -> (Lookup, Option<String>) {
+    let Some((status, body)) = res else {
+        return (Lookup::Failed, None);
+    };
+    if status != 200 {
+        return (Lookup::Missing, None);
+    }
+    let Ok(rec) = serde_json::from_str::<Record>(&body) else {
+        return (Lookup::Missing, None);
+    };
+    match rec.synced().map(str::to_string) {
+        Some(lrc) => match parse_checked(&lrc) {
+            Some(l) => (Lookup::Found(l), Some(lrc)),
+            None => (Lookup::Missing, None),
+        },
+        None => (Lookup::Missing, None),
+    }
+}
+
+/// Satu sumber lirik. Balikan pertama = ada respons jaringan (bukan gagal
+/// koneksi), kedua = LRC mentah kalau ketemu.
+type Provider = fn(&ureq::Agent, &TrackKey) -> (bool, Option<String>);
+
+/// Urutan = prioritas. Kata-per-kata dulu, lalu LRCMux yang membawa baris
+/// back-vocal ("La-la-la") seperti Apple Music, baru LRCLIB polos.
+const PROVIDERS: &[(&str, Provider)] = &[
+    ("Boidu", boidu_get),
+    ("LyricsPlus", lyricsplus_get),
+    ("AMLL", amll_get),
+    ("LRCMux", lrcmux_get),
+    ("LRCLIB", lrclib_get),
+    ("LRCLIB", lrclib_search),
+    ("Netease", netease_get),
+];
+
+fn search_query(key: &TrackKey) -> String {
+    if key.artist.is_empty() {
+        key.title.clone()
+    } else {
+        format!("{} {}", key.title, key.artist)
+    }
+}
+
+fn lrclib_get(agent: &ureq::Agent, key: &TrackKey) -> (bool, Option<String>) {
     let mut url = format!(
         "https://lrclib.net/api/get?track_name={}&artist_name={}",
         enc(&key.title),
@@ -329,33 +533,493 @@ pub fn fetch_lyrics(key: &TrackKey) -> Option<Lyrics> {
     if let Some(d) = key.duration_s {
         url.push_str(&format!("&duration={d}"));
     }
-
-    if let Some((200, body)) = request(&agent, &url) {
-        if let Ok(rec) = serde_json::from_str::<Record>(&body) {
-            if let Some(lrc) = rec.synced_lyrics.filter(|s| !s.is_empty()) {
-                store_cache(key, &lrc);
-                return Some(parse_lrc(&lrc));
-            }
-        }
-    }
-
-    let q = if key.artist.is_empty() {
-        key.title.clone()
-    } else {
-        format!("{} {}", key.title, key.artist)
+    let Some((status, body)) = request(agent, &url) else {
+        return (false, None);
     };
-    let search = format!("https://lrclib.net/api/search?q={}", enc(&q));
-    if let Some((200, body)) = request(&agent, &search) {
-        if let Ok(recs) = serde_json::from_str::<Vec<Record>>(&body) {
-            if let Some(best) = pick_best(&recs, key.duration_s) {
-                if let Some(lrc) = best.synced_lyrics.filter(|s| !s.is_empty()) {
-                    store_cache(key, &lrc);
-                    return Some(parse_lrc(&lrc));
-                }
-            }
+    if status != 200 {
+        return (true, None);
+    }
+    let lrc = serde_json::from_str::<Record>(&body)
+        .ok()
+        .and_then(|r| r.synced().map(str::to_string));
+    (true, lrc)
+}
+
+fn lrclib_search(agent: &ureq::Agent, key: &TrackKey) -> (bool, Option<String>) {
+    let url = format!(
+        "https://lrclib.net/api/search?q={}",
+        enc(&search_query(key))
+    );
+    let Some((status, body)) = request(agent, &url) else {
+        return (false, None);
+    };
+    if status != 200 {
+        return (true, None);
+    }
+    let lrc = serde_json::from_str::<Vec<Record>>(&body)
+        .ok()
+        .and_then(|recs| pick_best(&recs, key.duration_s))
+        .and_then(|r| r.synced().map(str::to_string));
+    (true, lrc)
+}
+
+/// LRCMux memakai bentuk respons LRCLIB, jadi `Record` bisa dipakai langsung.
+fn lrcmux_get(agent: &ureq::Agent, key: &TrackKey) -> (bool, Option<String>) {
+    let url = format!(
+        "https://api.lrcmux.dev/compat/lrclib/api/get?track_name={}&artist_name={}&duration={}",
+        enc(&key.title),
+        enc(&key.artist),
+        key.duration_s.unwrap_or(0)
+    );
+    let Some((status, body)) = request(agent, &url) else {
+        return (false, None);
+    };
+    if status != 200 {
+        return (true, None);
+    }
+    let lrc = serde_json::from_str::<Record>(&body)
+        .ok()
+        .and_then(|r| r.synced().map(str::to_string));
+    (true, lrc)
+}
+
+// ===== Provider kata-per-kata (TTML / KPOE) =====
+//
+// Semua mengembalikan string TTML atau LRC biasa; `parse_checked` yang
+// memilih jalur parser. Jaringan gagal -> (false, None) supaya panel
+// menampilkan "tidak bisa menghubungi", bukan "tidak ditemukan".
+
+/// Ambil isi field JSON bersarang mana pun yang ber-string TTML/LRC.
+fn json_find_string(v: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        serde_json::Value::Object(o) => keys
+            .iter()
+            .find_map(|k| o.get(*k).and_then(|inner| json_find_string(inner, keys))),
+        _ => None,
+    }
+}
+
+/// Boidu: satu endpoint, langsung TTML jadi. Provider paling murah.
+fn boidu_get(agent: &ureq::Agent, key: &TrackKey) -> (bool, Option<String>) {
+    let url = format!(
+        "https://lyrics-api.boidu.dev/getLyrics?s={}&a={}&al={}&d={}",
+        enc(&key.title),
+        enc(&key.artist),
+        enc(&key.album),
+        key.duration_s.unwrap_or(0)
+    );
+    let Some((status, body)) = request(agent, &url) else {
+        return (false, None);
+    };
+    if status != 200 {
+        return (true, None);
+    }
+    let json: serde_json::Value = match serde_json::from_str(&body) {
+        Ok(j) => j,
+        Err(_) => return (true, None),
+    };
+    (true, json_find_string(&json, &["ttml", "syncedLyrics", "lyrics"]))
+}
+
+/// AMLL: search -> ambil id -> get TTML. Dua langkah, satu thread.
+fn amll_get(agent: &ureq::Agent, key: &TrackKey) -> (bool, Option<String>) {
+    let search = format!(
+        "https://api.amll.dev/v1/lyrics/search?q={}",
+        enc(&search_query(key))
+    );
+    let Some((status, body)) = request(agent, &search) else {
+        return (false, None);
+    };
+    if status != 200 {
+        return (true, None);
+    }
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return (true, None);
+    };
+    let Some(id) = json
+        .pointer("/data/items/0/id")
+        .map(|v| match v {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string().trim_matches('"').to_string(),
+        })
+        .filter(|s| !s.is_empty() && s != "null")
+    else {
+        return (true, None);
+    };
+    let url = format!("https://api.amll.dev/v1/lyrics/get?id={id}");
+    let Some((status, body)) = request(agent, &url) else {
+        return (false, None);
+    };
+    if status != 200 {
+        return (true, None);
+    }
+    let json: serde_json::Value = match serde_json::from_str(&body) {
+        Ok(j) => j,
+        Err(_) => return (true, None),
+    };
+    (true, json_find_string(&json, &["lyrics", "ttml", "syncedLyrics"]))
+}
+
+/// LyricsPlus: responsnya array KPOE -> konversi ke TTML.
+fn lyricsplus_get(agent: &ureq::Agent, key: &TrackKey) -> (bool, Option<String>) {
+    let url = format!(
+        "https://lyricsplus.prjktla.my.id/v2/lyrics/get?title={}&artist={}&album={}&duration={}",
+        enc(&key.title),
+        enc(&key.artist),
+        enc(&key.album),
+        key.duration_s.unwrap_or(0)
+    );
+    let Some((status, body)) = request(agent, &url) else {
+        return (false, None);
+    };
+    if status != 200 {
+        return (true, None);
+    }
+    let json: serde_json::Value = match serde_json::from_str(&body) {
+        Ok(j) => j,
+        Err(_) => return (true, None),
+    };
+    // TTML utuh di "ttml" langsung pakai; kalau tidak, coba array KPOE.
+    if let Some(ttml) = json_find_string(&json, &["ttml"]) {
+        if ttml.contains("<tt") {
+            return (true, Some(ttml));
         }
     }
-    None
+    // Array KPOE bisa langsung di "lyrics"/"lines" atau bersembunyi di
+    // string "syncedLyrics".
+    let kpoe: Option<Vec<serde_json::Value>> = json
+        .get("lyrics")
+        .and_then(|v| v.as_array())
+        .or_else(|| json.get("lines").and_then(|v| v.as_array()))
+        .map(|a| a.to_vec())
+        .or_else(|| {
+            json.get("syncedLyrics")
+                .and_then(|v| v.as_str())
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|v| v.as_array().cloned())
+        });
+    let ttml = kpoe.as_deref().and_then(crate::ttml::kpoe_to_ttml);
+    (true, ttml.or_else(|| json_find_string(&json, &["syncedLyrics"])))
+}
+
+#[derive(Deserialize)]
+struct NeteaseSearch {
+    result: Option<NeteaseResult>,
+}
+
+#[derive(Deserialize)]
+struct NeteaseResult {
+    songs: Option<Vec<NeteaseSong>>,
+}
+
+#[derive(Deserialize)]
+struct NeteaseSong {
+    id: u64,
+}
+
+#[derive(Deserialize)]
+struct NeteaseLyric {
+    lrc: Option<NeteaseLrc>,
+}
+
+#[derive(Deserialize)]
+struct NeteaseLrc {
+    lyric: Option<String>,
+}
+
+fn netease_id(body: &str) -> Option<u64> {
+    serde_json::from_str::<NeteaseSearch>(body)
+        .ok()?
+        .result?
+        .songs?
+        .first()
+        .map(|s| s.id)
+}
+
+fn netease_lrc(body: &str) -> Option<String> {
+    serde_json::from_str::<NeteaseLyric>(body)
+        .ok()?
+        .lrc?
+        .lyric
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn netease_get(agent: &ureq::Agent, key: &TrackKey) -> (bool, Option<String>) {
+    let search = format!(
+        "https://music.163.com/api/cloudsearch/pc?s={}&type=1&offset=0&limit=1",
+        enc(&search_query(key))
+    );
+    let Some((status, body)) = request(agent, &search) else {
+        return (false, None);
+    };
+    if status != 200 {
+        return (true, None);
+    }
+    let Some(id) = netease_id(&body) else {
+        return (true, None);
+    };
+    let url = format!("https://music.163.com/api/song/lyric?id={id}&lv=1&kv=1&tv=-1");
+    let Some((status, body)) = request(agent, &url) else {
+        return (true, None);
+    };
+    if status != 200 {
+        return (true, None);
+    }
+    (true, netease_lrc(&body))
+}
+
+/// Jalankan semua provider bersamaan. Provider berprioritas lebih tinggi
+/// (indeks kecil) diberi waktu singkat (`grace`) untuk menyalip hasil yang
+/// sudah masuk, jadi sumber cepat tapi miskin tidak otomatis menang.
+fn race_providers(key: &TrackKey) -> (bool, Option<(String, String)>) {
+    let agent = agent();
+    let (tx, rx) = mpsc::channel::<(usize, bool, Option<String>)>();
+    for (idx, (_, provider)) in PROVIDERS.iter().enumerate() {
+        let tx = tx.clone();
+        let agent = agent.clone();
+        let key = key.clone();
+        let provider = *provider;
+        std::thread::spawn(move || {
+            let (ok, lrc) = provider(&agent, &key);
+            let _ = tx.send((idx, ok, lrc));
+        });
+    }
+    drop(tx);
+
+    let (reached, picked) = collect_best_idx(
+        &rx,
+        PROVIDERS.len(),
+        Duration::from_millis(800),
+        Instant::now() + Duration::from_secs(6),
+        |lrc| parse_checked(lrc).is_some(),
+    );
+    (
+        reached,
+        picked.map(|(idx, lrc)| (PROVIDERS[idx].0.to_string(), lrc)),
+    )
+}
+
+/// Pilih hasil valid berprioritas tertinggi (indeks terkecil). Setelah ada
+/// hasil, provider di atasnya masih boleh menang selama `grace`.
+#[cfg(test)]
+fn collect_best(
+    rx: &mpsc::Receiver<(usize, bool, Option<String>)>,
+    total: usize,
+    grace: Duration,
+    deadline: Instant,
+    valid: impl Fn(&str) -> bool,
+) -> (bool, Option<String>) {
+    let (reached, best) = collect_best_idx(rx, total, grace, deadline, valid);
+    (reached, best.map(|(_, lrc)| lrc))
+}
+
+fn collect_best_idx(
+    rx: &mpsc::Receiver<(usize, bool, Option<String>)>,
+    total: usize,
+    grace: Duration,
+    deadline: Instant,
+    valid: impl Fn(&str) -> bool,
+) -> (bool, Option<(usize, String)>) {
+    let mut reached = false;
+    let mut left = total;
+    let mut best: Option<(usize, String)> = None;
+    let mut wait_until = deadline;
+    while left > 0 {
+        let wait = wait_until.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            break;
+        }
+        let Ok((idx, ok, lrc)) = rx.recv_timeout(wait) else {
+            break;
+        };
+        left -= 1;
+        reached |= ok;
+        let Some(lrc) = lrc.filter(|l| valid(l)) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(b, _)| idx < *b) {
+            best = Some((idx, lrc));
+            if idx == 0 {
+                break;
+            }
+            wait_until = (Instant::now() + grace).min(deadline);
+        }
+    }
+    (reached, best)
+}
+
+pub fn fetch_lyrics(key: &TrackKey) -> Lookup {
+    if let Some((cached, src)) = read_cache(key) {
+        if let Some(mut l) = parse_checked(&cached) {
+            l.source = src.unwrap_or_else(|| "Cache".into());
+            return Lookup::Found(l);
+        }
+    }
+
+    let (reached, hit) = race_providers(key);
+    if let Some((src, lrc)) = hit {
+        store_cache(key, &lrc, &src);
+        if let Some(mut l) = parse_checked(&lrc) {
+            l.source = src;
+            return Lookup::Found(l);
+        }
+    }
+    if reached { Lookup::Missing } else { Lookup::Failed }
+}
+
+/// Manual search: seluruh hasil LRCLIB, untuk daftar di jendela Cari Lagu.
+pub fn search_records(query: &str) -> Option<Vec<Record>> {
+    let agent = agent();
+    let url = format!("https://lrclib.net/api/search?q={}", enc(query));
+    let (status, body) = request(&agent, &url)?;
+    if status != 200 {
+        return None;
+    }
+    serde_json::from_str::<Vec<Record>>(&body).ok()
+}
+
+/// Hasil pencarian AMLL (kata-per-kata). Bentuk item berbeda dari LRCLIB,
+/// jadi dipetakan ke `Record` dengan `amll_id` terisi.
+pub fn search_amll(query: &str) -> Option<Vec<Record>> {
+    let agent = agent();
+    let url = format!("https://api.amll.dev/v1/lyrics/search?q={}", enc(query));
+    let (status, body) = request(&agent, &url)?;
+    if status != 200 {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let items = json.pointer("/data/items")?.as_array()?;
+    let text = |v: Option<&serde_json::Value>| -> String {
+        match v {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Array(a)) => a
+                .iter()
+                .filter_map(|x| x.get("name").and_then(|n| n.as_str()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => String::new(),
+        }
+    };
+    Some(
+        items
+            .iter()
+            .filter_map(|it| {
+                let id = match it.get("id")? {
+                    serde_json::Value::String(s) => s.clone(),
+                    v => v.to_string(),
+                };
+                let title = text(
+                    it.get("trackName")
+                        .or_else(|| it.get("name"))
+                        .or_else(|| it.get("title")),
+                );
+                if title.is_empty() {
+                    return None;
+                }
+                Some(Record {
+                    track_name: title,
+                    artist_name: text(it.get("artistName").or_else(|| it.get("artists"))),
+                    album_name: text(it.get("albumName").or_else(|| it.get("album"))),
+                    duration: it.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    synced_lyrics: None,
+                    plain_lyrics: None,
+                    amll_id: Some(id),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Ambil TTML AMLL berdasarkan id hasil pencarian.
+pub fn fetch_amll_id(id: &str) -> Lookup {
+    let agent = agent();
+    let url = format!("https://api.amll.dev/v1/lyrics/get?id={id}");
+    let Some((status, body)) = request(&agent, &url) else {
+        return Lookup::Failed;
+    };
+    if status != 200 {
+        return Lookup::Missing;
+    }
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return Lookup::Missing;
+    };
+    match json_find_string(&json, &["lyrics", "ttml", "syncedLyrics"]) {
+        Some(lrc) => match parse_checked(&lrc) {
+            Some(mut l) => {
+                l.source = "AMLL".into();
+                Lookup::Found(l)
+            }
+            None => Lookup::Missing,
+        },
+        None => Lookup::Missing,
+    }
+}
+
+/// Simpan lirik pilihan manual sebagai cache lagu ini (dipakai lagi nanti).
+pub fn save_lrc(key: &TrackKey, lrc: &str, source: &str) {
+    store_cache(key, lrc, source);
+}
+
+fn cache_dir() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    base.join("floating-lyrics").join("cache")
+}
+
+/// (jumlah file, total byte) cache lirik di disk.
+pub fn cache_stats() -> (usize, u64) {
+    let Ok(entries) = std::fs::read_dir(cache_dir()) else {
+        return (0, 0);
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .fold((0, 0), |(n, b), m| (n + 1, b + m.len()))
+}
+
+/// Hapus semua file cache lirik; balikan jumlah file yang terhapus.
+pub fn clear_cache() -> usize {
+    let Ok(entries) = std::fs::read_dir(cache_dir()) else {
+        return 0;
+    };
+    let files: Vec<_> = entries
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .map(|e| e.path())
+        .collect();
+    let mut removed = 0;
+    for path in files {
+        if std::fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Ambil ulang lirik dari satu sumber saja (pilihan manual), lalu simpan ke
+/// cache lagu ini supaya menang atas hasil otomatis berikutnya.
+pub fn fetch_from(name: &str, key: &TrackKey) -> Lookup {
+    let agent = agent();
+    let (label, provider): (&str, Provider) = match name {
+        "boidu" => ("Boidu", boidu_get),
+        "amll" => ("AMLL", amll_get),
+        _ => ("LRCLIB", lrclib_get),
+    };
+    let (reached, lrc) = provider(&agent, key);
+    if let Some(lrc) = lrc {
+        if let Some(mut l) = parse_checked(&lrc) {
+            l.source = label.into();
+            store_cache(key, &lrc, label);
+            return Lookup::Found(l);
+        }
+    }
+    if reached { Lookup::Missing } else { Lookup::Failed }
 }
 
 #[cfg(test)]
@@ -390,10 +1054,11 @@ mod tests {
     }
 
     #[test]
-    fn line_at_returns_neighbours() {
+    fn index_at_picks_active_line() {
         let l = parse_lrc("[00:01.00] one\n[00:02.00] two\n");
-        let (p, c, n) = l.line_at(Duration::from_millis(2_500)).unwrap();
-        assert_eq!((p, c, n), (Some("one"), "two", None));
+        assert_eq!(l.index_at(Duration::from_millis(2_500)), Some(1));
+        assert_eq!(l.index_at(Duration::from_millis(500)), None);
+        assert_eq!(Lyrics::default().index_at(Duration::from_secs(1)), None);
     }
 
     #[test]
@@ -426,6 +1091,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn track_title_first_gets_swapped_for_lyrics_channel() {
+        // Channel lirik: "Judul - Artis (Lyrics)", nama channel memuat artis.
+        let (t, a) = parse_track(
+            "The Cure - Olivia Rodrigo (Lyrics)",
+            "Olivia Rodrigo Melodies World",
+        );
+        assert_eq!((t.as_str(), a.as_str()), ("The Cure", "Olivia Rodrigo"));
+        // Format biasa tidak dibalik.
+        let (t, a) = parse_track("Olivia Rodrigo - The Cure", "Olivia Rodrigo");
+        assert_eq!((t.as_str(), a.as_str()), ("The Cure", "Olivia Rodrigo"));
+        // "- Topic" juga kekenal.
+        let (t, a) = parse_track(
+            "The Cure - Olivia Rodrigo (Lyrics)",
+            "Olivia Rodrigo - Topic",
+        );
+        assert_eq!((t.as_str(), a.as_str()), ("The Cure", "Olivia Rodrigo"));
+        // Tanpa pemisah: judul apa adanya.
+        let (t, a) = parse_track("vampire", "Olivia Rodrigo");
+        assert_eq!((t.as_str(), a.as_str()), ("vampire", "Olivia Rodrigo"));
+    }
+
+    #[test]
+    fn ranks_title_matches_before_artist_then_duration() {
+        let mut list: Vec<Record> = serde_json::from_str(
+            r#"[
+             {"trackName":"The Cure","artistName":"Olivia Rodrigo","duration":400,"syncedLyrics":"[00:01.00] a"},
+             {"trackName":"deja vu","artistName":"Olivia Rodrigo","duration":200,"syncedLyrics":"[00:01.00] b"},
+             {"trackName":"The Cure","artistName":"Olivia Rodrigo","duration":205,"syncedLyrics":"[00:01.00] c"}
+            ]"#,
+        )
+        .unwrap();
+        rank_records(&mut list, "the cure", Some(200));
+        assert_eq!(list[0].duration, 205.0);
+        assert_eq!(list[1].duration, 400.0);
+        assert_eq!(list[2].track_name, "deja vu");
+    }
+
+    #[test]
+    fn strips_topic_from_smtc_artist() {
+        assert_eq!(clean_artist("Goliath - Topic"), Some("Goliath".into()));
+        assert_eq!(clean_artist("Goliath"), Some("Goliath".into()));
+        assert_eq!(clean_artist("Topic"), None);
+        assert_eq!(clean_artist("  "), None);
+    }
+
     const RESULTS: &str = r#"[
      {"trackName":"A","artistName":"X","duration":200,"syncedLyrics":null},
      {"trackName":"A","artistName":"X","duration":201,"syncedLyrics":"[00:01.00] hi"},
@@ -443,14 +1154,122 @@ mod tests {
     }
 
     #[test]
-    fn rejects_far_duration_match() {
-        assert!(pick_best(&recs(), Some(400)).is_none());
+    fn falls_back_to_nearest_duration() {
+        let best = pick_best(&recs(), Some(400)).unwrap();
+        assert_eq!(best.duration, 260.0);
     }
 
     #[test]
     fn ignores_records_without_synced() {
         let best = pick_best(&recs(), None).unwrap();
         assert!(best.synced_lyrics.is_some());
+    }
+
+    #[test]
+    fn record_preview_uses_timestamps_or_plain_lines() {
+        let synced: Record = serde_json::from_str(
+            r#"{"trackName":"A","artistName":"X","duration":200,"syncedLyrics":"[00:01.00] hi"}"#,
+        )
+        .unwrap();
+        assert_eq!(synced.preview(), vec![("00:01.00".into(), "hi".into())]);
+
+        let plain: Record = serde_json::from_str(
+            r#"{"trackName":"A","artistName":"X","duration":200,"plainLyrics":"one\ntwo"}"#,
+        )
+        .unwrap();
+        assert_eq!(plain.preview().len(), 2);
+        assert_eq!(plain.preview()[0].0, "");
+        assert!(plain.synced().is_none());
+    }
+
+    #[test]
+    #[ignore] // butuh jaringan; jalankan manual: cargo test live_word_provider -- --ignored
+    fn live_word_provider() {
+        let key = TrackKey {
+            title: "Masih Disini Masih Denganmu".into(),
+            artist: "Goliath".into(),
+            album: String::new(),
+            duration_s: None,
+        };
+        let (reached, hit) = race_providers(&key);
+        assert!(reached, "tidak ada provider menjawab");
+        let (_, lrc) = hit.expect("ada yang menjawab tapi tanpa lirik");
+        assert!(
+            lrc.trim_start().starts_with("<tt"),
+            "harus TTML kata-per-kata dari provider baru, dapat: {}",
+            &lrc[..lrc.len().min(80)]
+        );
+        let lyrics = parse_checked(&lrc).expect("TTML harus ter-parse");
+        assert!(lyrics.lines[0].words.len() > 1, "harus ada kata ber-timestamp");
+    }
+
+    #[test]
+    fn lookup_marks_network_error_as_failed() {
+        assert!(matches!(lookup_from_get(None).0, Lookup::Failed));
+    }
+
+    #[test]
+    fn lookup_marks_reachable_empty_as_missing() {
+        assert!(matches!(lookup_from_get(Some((404, String::new()))).0, Lookup::Missing));
+        assert!(matches!(lookup_from_get(Some((200, "[]".into()))).0, Lookup::Missing));
+    }
+
+    #[test]
+    fn lookup_finds_synced_and_returns_raw_lrc() {
+        let body = r#"{"trackName":"A","artistName":"X","syncedLyrics":"[00:01.00] hi"}"#;
+        let (got, lrc) = lookup_from_get(Some((200, body.into())));
+        assert!(matches!(got, Lookup::Found(_)));
+        assert_eq!(lrc.as_deref(), Some("[00:01.00] hi"));
+    }
+
+    #[test]
+    fn race_prefers_higher_priority_within_grace() {
+        let (tx, rx) = mpsc::channel();
+        // Hasil cepat tapi miskin (indeks 4) masuk dulu, lalu yang kaya (3).
+        tx.send((4, true, Some("[00:01.00] polos".to_string()))).unwrap();
+        tx.send((3, true, Some("[00:01.00] kaya".to_string()))).unwrap();
+        drop(tx);
+        let (_, got) = collect_best(
+            &rx,
+            2,
+            Duration::from_millis(50),
+            Instant::now() + Duration::from_secs(1),
+            |l| l.contains("polos") || l.contains("kaya"),
+        );
+        assert_eq!(got.as_deref(), Some("[00:01.00] kaya"));
+    }
+
+    #[test]
+    fn race_skips_invalid_hit() {
+        let (tx, rx) = mpsc::channel();
+        tx.send((1, true, Some("bukan lirik".to_string()))).unwrap();
+        tx.send((2, true, Some("[00:01.00] ok".to_string()))).unwrap();
+        drop(tx);
+        let (_, got) = collect_best(
+            &rx,
+            2,
+            Duration::from_millis(50),
+            Instant::now() + Duration::from_secs(1),
+            |l| parse_checked(l).is_some(),
+        );
+        assert_eq!(got.as_deref(), Some("[00:01.00] ok"));
+    }
+
+    #[test]
+    fn parse_checked_rejects_plain_text_and_accepts_bom() {
+        assert!(parse_checked("lirik tanpa waktu\n").is_none());
+        assert_eq!(parse_checked("\u{feff}[00:01.00] halo").unwrap().lines.len(), 1);
+    }
+
+    #[test]
+    fn reads_netease_song_and_lyric() {
+        let search = r#"{"result":{"songs":[{"id":451703096},{"id":1}]}}"#;
+        assert_eq!(netease_id(search), Some(451703096));
+        assert_eq!(netease_id("{}"), None);
+
+        let lyric = r#"{"lrc":{"lyric":"[00:01.000] hi"}}"#;
+        assert_eq!(netease_lrc(lyric).as_deref(), Some("[00:01.000] hi"));
+        assert_eq!(netease_lrc(r#"{"lrc":{"lyric":""}}"#), None);
     }
 
     #[test]

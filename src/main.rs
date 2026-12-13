@@ -1,82 +1,930 @@
+#![windows_subsystem = "windows"]
+
 mod config;
 mod hit;
 mod lyrics;
 mod media;
+mod romaji;
 mod sync;
+mod ttml;
 
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use config::Config;
 use egui::{Align2, Color32, FontId};
-use lyrics::{clean_title, fetch_lyrics, Lyrics, TrackKey};
-use media::{Command, Snapshot};
+use lyrics::{
+    clean_artist, fetch_lyrics, parse_track, Lookup, Lyrics, Record, TrackKey, Word,
+};
+use media::{Command, SessionInfo, Snapshot};
 use sync::PlayClock;
 
-const TOOLBAR_H: f32 = 32.0;
-const OUTLINE: [(f32, f32); 8] = [
-    (-1.5, 0.0),
-    (1.5, 0.0),
-    (0.0, -1.5),
-    (0.0, 1.5),
-    (-1.5, -1.5),
-    (1.5, -1.5),
-    (-1.5, 1.5),
-    (1.5, 1.5),
+const HOVER_BG: f32 = 0.96;
+const HEADER_H: f32 = 56.0;
+/// Lebar minimum window: cukup untuk header penuh + judul; tinggi bebas.
+const MIN_W: f32 = 540.0;
+/// Footer dua baris: progres + waktu, lalu satu baris mode/toggle + transport
+/// + offset yang sejajar.
+const FOOTER_H: f32 = 90.0;
+
+const PANEL_BG: Color32 = Color32::from_rgb(0x18, 0x1a, 0x21);
+const PANEL_LINE: Color32 = Color32::from_rgb(0x2a, 0x2d, 0x38);
+const FG: Color32 = Color32::from_rgb(0xe8, 0xea, 0xf0);
+const DIM: Color32 = Color32::from_rgb(0x8a, 0x90, 0xa0);
+const NEXT_FG: Color32 = Color32::from_rgb(0xc3, 0xc7, 0xd2);
+const MINT: Color32 = Color32::from_rgb(0x8c, 0xf0, 0xcf);
+const MENU_W: f32 = 256.0;
+const MENU_BG: Color32 = Color32::from_rgb(0x1e, 0x20, 0x29);
+const MENU_LINE: Color32 = Color32::from_rgb(0x2f, 0x33, 0x40);
+const MENU_HOVER: Color32 = Color32::from_rgb(0x23, 0x27, 0x33);
+const DANGER: Color32 = Color32::from_rgb(0xff, 0x9d, 0x9d);
+const ON_MINT: Color32 = Color32::from_rgb(0x0d, 0x0f, 0x14);
+const INPUT_BG: Color32 = Color32::from_rgb(0x0f, 0x11, 0x17);
+const INPUT_LINE: Color32 = Color32::from_rgb(0x3a, 0x3f, 0x4d);
+const ROW_HOVER: Color32 = Color32::from_rgb(0x1f, 0x22, 0x2b);
+/// Mint 14% di atas permukaan gelap (sudah dipremultiply).
+const MINT_14: Color32 = Color32::from_rgba_premultiplied(19, 33, 29, 36);
+const LINE_ANIM: f32 = 0.38;
+const CHROME_ANIM: f32 = 0.12;
+/// Pilihan warna teks di menu: (nama, hex).
+const PALETTE: [(&str, &str); 6] = [
+    ("Kuning", "#FFD84A"),
+    ("Putih", "#FFFFFF"),
+    ("Sian", "#5BE7FF"),
+    ("Hijau", "#7DFF8A"),
+    ("Pink", "#FF8AC8"),
+    ("Oranye", "#FFA24A"),
 ];
 
+/// Debug sementara: jejak ke %TEMP%\fl-debug.log.
+fn dbg_log(msg: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("fl-debug.log"))
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// Pecah teks jadi token yang bisa dibungkus: kata (spasi ikut di belakang)
+/// untuk teks Latin, atau per karakter untuk CJK tanpa spasi.
+fn split_tokens(text: &str) -> Vec<String> {
+    if text.split_whitespace().count() <= 1 {
+        text.chars().map(|c| c.to_string()).collect()
+    } else {
+        text.split_inclusive(' ').map(|s| s.to_string()).collect()
+    }
+}
+
+fn measure_w(ctx: &egui::Context, text: &str, font: FontId) -> f32 {
+    ctx.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, Color32::WHITE).size().x)
+}
+
+/// Greedy wrap: kembalikan indeks awal tiap baris baru (tanpa batas jumlah
+/// baris) supaya teks tetap utuh saat window sempit.
+fn wrap_breaks(tokens: &[String], max_w: f32, font: FontId, ctx: &egui::Context) -> Vec<usize> {
+    let mut breaks = Vec::new();
+    let mut cur = String::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        let test = format!("{cur}{tok}");
+        if !cur.is_empty() && measure_w(ctx, &test, font.clone()) > max_w {
+            breaks.push(i);
+            cur.clear();
+        }
+        cur.push_str(tok);
+    }
+    breaks
+}
+
+/// Gabung token jadi baris sesuai titik potong `breaks`.
+fn join_lines(tokens: &[String], breaks: &[usize]) -> Vec<String> {
+    let mut lines = Vec::with_capacity(breaks.len() + 1);
+    let mut start = 0;
+    for &b in breaks {
+        lines.push(tokens[start..b].concat());
+        start = b;
+    }
+    lines.push(tokens[start..].concat());
+    lines
+}
+
+/// Bungkus daftar kata (karaoke) jadi beberapa kelompok baris.
+fn wrap_word_groups(
+    ctx: &egui::Context,
+    words: &[Word],
+    size: f32,
+    max_w: f32,
+) -> Vec<Vec<Word>> {
+    let font = FontId::new(size, egui::FontFamily::Name(BOLD.into()));
+    let tokens: Vec<String> = words.iter().map(|w| w.text.clone()).collect();
+    let breaks = wrap_breaks(&tokens, max_w, font, ctx);
+    let mut groups = Vec::with_capacity(breaks.len() + 1);
+    let mut start = 0;
+    for &b in &breaks {
+        groups.push(words[start..b].to_vec());
+        start = b;
+    }
+    groups.push(words[start..].to_vec());
+    groups
+}
+
 fn main() -> eframe::Result {
-    let cfg = Config::load();
+    let mut cfg = Config::load();
+    // Tata letak baru (header + 5 baris + footer) butuh ruang; jendela lama
+    // 720x150 dari config sebelumnya tidak bisa memuatnya.
+    // Ruang untuk header + baris mode + footer.
+    if cfg.height < 390.0 {
+        cfg.height = 420.0;
+    }
+    if cfg.width < MIN_W {
+        cfg.width = 720.0;
+    }
     let options = eframe::NativeOptions {
+        // Windows wgpu surface di mesin ini tidak mendukung alpha (window jadi hitam pekat),
+        // jalur GL bisa. Lihat progress.md.
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_title("Floating Lyrics")
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
-            .with_taskbar(false)
             .with_active(false)
             .with_inner_size([cfg.width, cfg.height])
-            .with_position([cfg.pos.0, cfg.pos.1]),
+            .with_position([cfg.pos.0, cfg.pos.1])
+            .with_min_inner_size([MIN_W, 1.0])
+            // Dipikirkan saat window dibuat, sebelum explorer sempat membaca
+            // ikon lama; WM_SETICON belakangan tidak cukup untuk taskbar.
+            .with_icon(egui::IconData {
+                rgba: include_bytes!("../assets/icon.rgba").to_vec(),
+                width: 64,
+                height: 64,
+            }),
         ..Default::default()
     };
     let start = cfg.clone();
-    eframe::run_native(
+    let r = eframe::run_native(
         "floating-lyrics",
         options,
         Box::new(move |cc| {
             hit::install(cc);
-            load_fonts(&cc.egui_ctx);
+            load_fonts(&cc.egui_ctx, &start.font);
             hit::set_passthrough(start.click_through);
             Ok(Box::new(App::new(start)))
         }),
-    )
+    );
+    dbg_log(&format!("run_native selesai: {:?}", r.as_ref().err()));
+    r
 }
 
-fn load_fonts(ctx: &egui::Context) {
+/// Family tambahan: egui tidak punya bobot font, jadi tiap bobot jadi family.
+const BOLD: &str = "inter-bold";
+const SEMI: &str = "inter-semi";
+
+/// Font lirik yang bisa dipilih. Path kosong = font bawaan (Inter).
+const FONTS: &[(&str, &str)] = &[
+    ("Inter", ""),
+    ("Segoe UI", "C:\\Windows\\Fonts\\segoeui.ttf"),
+    ("Segoe UI Semibold", "C:\\Windows\\Fonts\\seguisb.ttf"),
+    ("Tahoma", "C:\\Windows\\Fonts\\tahoma.ttf"),
+    ("Verdana", "C:\\Windows\\Fonts\\verdana.ttf"),
+];
+
+fn load_fonts(ctx: &egui::Context, choice: &str) {
     let mut fonts = egui::FontDefinitions::default();
-    let mut added = false;
-    for path in [
-        "C:\\Windows\\Fonts\\segoeui.ttf",
-        "C:\\Windows\\Fonts\\seguisym.ttf",
-        "C:\\Windows\\Fonts\\malgun.ttf",
+    for (name, bytes) in [
+        ("inter", &include_bytes!("../assets/Inter-Regular.ttf")[..]),
+        (BOLD, &include_bytes!("../assets/Inter-Bold.ttf")[..]),
+        (SEMI, &include_bytes!("../assets/Inter-SemiBold.ttf")[..]),
     ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            let name = path.rsplit('\\').next().unwrap_or("font").to_string();
+        fonts.font_data.insert(
+            name.to_string(),
+            Arc::new(egui::FontData::from_static(bytes)),
+        );
+    }
+    let proportional = fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default();
+    proportional.insert(0, "inter".to_string());
+    let regular = proportional.clone();
+    // Font pilihan user menggantikan Inter di family BOLD/SEMI (yang dipakai
+    // lirik). Gagal baca file = tetap Inter.
+    let chosen = FONTS
+        .iter()
+        .find(|(name, _)| *name == choice)
+        .map(|(_, path)| *path)
+        .unwrap_or("");
+    let custom = (!chosen.is_empty())
+        .then(|| std::fs::read(chosen).ok())
+        .flatten();
+    for family in [BOLD, SEMI] {
+        let mut list = Vec::new();
+        if let Some(bytes) = &custom {
+            let id = format!("{family}-custom");
             fonts
                 .font_data
-                .insert(name.clone(), Arc::new(egui::FontData::from_owned(bytes)));
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .push(name);
-            added = true;
+                .insert(id.clone(), Arc::new(egui::FontData::from_owned(bytes.clone())));
+            list.push(id);
+        }
+        list.push(family.to_string());
+        list.extend(regular.iter().cloned());
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(family.into()), list);
+    }
+    // Font sistem sebagai cadangan untuk glyph yang tidak ada di Inter.
+    // Segoe UI Symbol (2,4 MB) tidak dimuat: glyph langka diambil on-demand
+    // oleh system-font fallback eframe.
+    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
+        let name = "segoeui.ttf";
+        fonts
+            .font_data
+            .insert(name.to_string(), Arc::new(egui::FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push(name.to_string());
+    }
+    ctx.set_fonts(fonts);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Icon {
+    Pin,
+    Search,
+    Dots,
+    Close,
+    /// Kursor/panah, penanda "klik tembus".
+    Cursor,
+    /// I-beam: sorotan per kata (belum aktif).
+    PerWord,
+    /// Tiga baris teks: mode biasa.
+    Lines,
+    /// Mikrofon: mode karaoke.
+    Karaoke,
+    /// Huruf A: romanisasi.
+    Romaji,
+    /// Tombol pemutar: sebelumnya, mundur, putar, jeda, maju, berikutnya.
+    Prev,
+    Rewind,
+    Play,
+    Pause,
+    Forward,
+    Next,
+    /// Ikon window & logo musik.
+    MusicNote,
+    Minimize,
+    Maximize,
+    Restore,
+}
+
+/// Ikon digambar sebagai garis (bukan glyph) supaya bentuknya sama di semua
+/// font dan tetap tajam saat jendela diskalakan.
+fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32) {
+    let k = 18.0 / 24.0;
+    let origin = rect.center() - egui::vec2(12.0 * k, 12.0 * k);
+    let p = |x: f32, y: f32| origin + egui::vec2(x * k, y * k);
+    let stroke = egui::Stroke::new(1.8 * k, color);
+    match icon {
+        Icon::Pin => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    p(9.0, 3.0),
+                    p(15.0, 3.0),
+                    p(14.0, 9.0),
+                    p(17.0, 12.0),
+                    p(17.0, 14.0),
+                    p(7.0, 14.0),
+                    p(7.0, 12.0),
+                    p(10.0, 9.0),
+                ],
+                stroke,
+            ));
+            painter.line_segment([p(12.0, 14.0), p(12.0, 22.0)], stroke);
+        }
+        Icon::Search => {
+            painter.circle_stroke(p(11.0, 11.0), 6.0 * k, stroke);
+            painter.line_segment([p(15.2, 15.2), p(20.0, 20.0)], stroke);
+        }
+        Icon::Dots => {
+            for y in [5.0, 12.0, 19.0] {
+                painter.circle_filled(p(12.0, y), 1.7 * k, color);
+            }
+        }
+        Icon::Close => {
+            painter.line_segment([p(6.0, 6.0), p(18.0, 18.0)], stroke);
+            painter.line_segment([p(18.0, 6.0), p(6.0, 18.0)], stroke);
+        }
+        Icon::Cursor => {
+            painter.add(egui::Shape::closed_line(
+                vec![p(5.0, 3.0), p(19.0, 10.0), p(13.0, 12.0), p(11.0, 18.0)],
+                stroke,
+            ));
+        }
+        Icon::PerWord => {
+            painter.line_segment([p(9.0, 5.0), p(15.0, 5.0)], stroke);
+            painter.line_segment([p(12.0, 5.0), p(12.0, 19.0)], stroke);
+            painter.line_segment([p(9.0, 19.0), p(15.0, 19.0)], stroke);
+        }
+        Icon::Lines => {
+            for (y, x0, x1) in [(6.0, 5.0, 19.0), (12.0, 5.0, 19.0), (18.0, 5.0, 14.0)] {
+                painter.line_segment([p(x0, y), p(x1, y)], stroke);
+            }
+        }
+        Icon::Karaoke => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(p(9.0, 3.0), p(15.0, 13.0)),
+                3.0 * k,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(6.0, 10.0), p(6.0, 13.0)], stroke);
+            painter.line_segment([p(18.0, 10.0), p(18.0, 13.0)], stroke);
+            painter.line_segment([p(6.0, 13.0), p(8.0, 17.0)], stroke);
+            painter.line_segment([p(18.0, 13.0), p(16.0, 17.0)], stroke);
+            painter.line_segment([p(8.0, 17.0), p(16.0, 17.0)], stroke);
+            painter.line_segment([p(12.0, 17.0), p(12.0, 21.0)], stroke);
+            painter.line_segment([p(9.0, 21.0), p(15.0, 21.0)], stroke);
+        }
+        Icon::Romaji => {
+            painter.line_segment([p(6.5, 19.0), p(12.0, 5.0)], stroke);
+            painter.line_segment([p(12.0, 5.0), p(17.5, 19.0)], stroke);
+            painter.line_segment([p(9.0, 14.0), p(15.0, 14.0)], stroke);
+        }
+        Icon::Prev => {
+            painter.add(egui::Shape::closed_line(
+                vec![p(15.0, 5.0), p(6.0, 12.0), p(15.0, 19.0)],
+                stroke,
+            ));
+            painter.line_segment([p(18.0, 5.0), p(18.0, 19.0)], stroke);
+        }
+        Icon::Next => {
+            painter.add(egui::Shape::closed_line(
+                vec![p(9.0, 5.0), p(18.0, 12.0), p(9.0, 19.0)],
+                stroke,
+            ));
+            painter.line_segment([p(6.0, 5.0), p(6.0, 19.0)], stroke);
+        }
+        Icon::Play => {
+            painter.add(egui::Shape::closed_line(
+                vec![p(8.0, 5.0), p(19.0, 12.0), p(8.0, 19.0)],
+                stroke,
+            ));
+        }
+        Icon::Pause => {
+            painter.line_segment([p(9.0, 5.0), p(9.0, 19.0)], stroke);
+            painter.line_segment([p(15.0, 5.0), p(15.0, 19.0)], stroke);
+        }
+        Icon::Rewind => {
+            for (tip_x, base_x) in [(13.0, 4.0), (21.0, 12.0)] {
+                painter.add(egui::Shape::closed_line(
+                    vec![
+                        p(base_x, 12.0),
+                        p(tip_x, 5.0),
+                        p(tip_x, 19.0),
+                    ],
+                    stroke,
+                ));
+            }
+        }
+        Icon::Forward => {
+            for (tip_x, base_x) in [(11.0, 20.0), (3.0, 12.0)] {
+                painter.add(egui::Shape::closed_line(
+                    vec![
+                        p(base_x, 12.0),
+                        p(tip_x, 5.0),
+                        p(tip_x, 19.0),
+                    ],
+                    stroke,
+                ));
+            }
+        }
+        Icon::MusicNote => {
+            painter.line_segment([p(9.0, 18.0), p(9.0, 5.0)], stroke);
+            painter.line_segment([p(9.0, 5.0), p(20.0, 3.0)], stroke);
+            painter.line_segment([p(20.0, 3.0), p(20.0, 16.0)], stroke);
+            painter.circle_stroke(p(6.0, 18.0), 3.0 * k, stroke);
+            painter.circle_stroke(p(17.0, 16.0), 3.0 * k, stroke);
+        }
+        Icon::Minimize => {
+            painter.line_segment([p(6.0, 12.0), p(18.0, 12.0)], stroke);
+        }
+        Icon::Maximize => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(p(6.0, 6.0), p(18.0, 18.0)),
+                1.5 * k,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        Icon::Restore => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(p(5.5, 8.5), p(15.5, 18.5)),
+                1.0 * k,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(8.5, 8.5), p(8.5, 5.5)], stroke);
+            painter.line_segment([p(8.5, 5.5), p(18.5, 5.5)], stroke);
+            painter.line_segment([p(18.5, 5.5), p(18.5, 15.5)], stroke);
+            painter.line_segment([p(18.5, 15.5), p(15.5, 15.5)], stroke);
         }
     }
-    if added {
-        ctx.set_fonts(fonts);
+}
+
+/// Tombol offset 36 pt ala mockup: latar #232733, teks 12,5.
+fn offset_btn(ui: &mut egui::Ui, rect: egui::Rect, label: &str, tip: &str) -> bool {
+    let resp = ui.interact(rect, ui.scope_id().with(("offset-btn", label)), egui::Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 8.0, if resp.hovered() { MENU_HOVER } else { MENU_BG });
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::new(12.5, egui::FontFamily::Name(SEMI.into())),
+        FG,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
+}
+
+/// Tombol kontrol pemutar media (Prev, Rewind, Play/Pause, Forward, Next).
+fn transport_btn(ui: &mut egui::Ui, rect: egui::Rect, id: &str, icon: Icon, tip: &str) -> bool {
+    let resp = ui.interact(rect, ui.scope_id().with(("tr-btn", id)), egui::Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        8.0,
+        if resp.hovered() {
+            Color32::from_rgb(0x2c, 0x31, 0x3e)
+        } else {
+            MENU_HOVER
+        },
+    );
+    paint_icon(
+        painter,
+        egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0)),
+        icon,
+        if resp.hovered() { MINT } else { FG },
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
+}
+
+/// Toggle chip 36 pt ala mockup: latar #232733, aktif mint 14% + teks mint.
+fn toggle_chip(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    id: &str,
+    label: &str,
+    icon: Option<Icon>,
+    active: bool,
+    tip: &str,
+) -> bool {
+    let resp = ui.interact(rect, ui.scope_id().with(id), egui::Sense::click());
+    let bg = if active {
+        MINT_14
+    } else if resp.hovered() {
+        Color32::from_rgb(0x2c, 0x31, 0x3e)
+    } else {
+        MENU_HOVER
+    };
+    let fg = if active { MINT } else { NEXT_FG };
+    let painter = ui.painter();
+    if active {
+        painter.rect_filled(rect, 8.0, PANEL_BG);
+    }
+    painter.rect_filled(rect, 8.0, bg);
+    let tw = text_w(ui, label, 12.5, true);
+    let iw = if icon.is_some() && !label.is_empty() { 22.0 } else { 0.0 };
+    let mut x = rect.center().x - (tw + iw) * 0.5;
+    if let Some(icon) = icon {
+        let ix = if label.is_empty() { rect.center().x } else { x + 8.0 };
+        paint_icon(
+            painter,
+            egui::Rect::from_center_size(
+                egui::pos2(ix, rect.center().y),
+                egui::vec2(16.0, 16.0),
+            ),
+            icon,
+            fg,
+        );
+        x += iw;
+    }
+    if !label.is_empty() {
+        let font = if active {
+            FontId::new(12.5, egui::FontFamily::Name(BOLD.into()))
+        } else {
+            FontId::new(12.5, egui::FontFamily::Name(SEMI.into()))
+        };
+        painter.text(egui::pos2(x, rect.center().y), Align2::LEFT_CENTER, label, font, fg);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
+}
+
+/// Satu baris menu ala mockup: label kiri, petunjuk kanan, hover #232733.
+fn menu_row(ui: &mut egui::Ui, label: &str, hint: Option<(&str, Color32)>, danger: bool) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 27.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.painter().rect_filled(rect, 8.0, MENU_HOVER);
+    }
+    let color = if danger { DANGER } else { FG };
+    let painter = ui.painter();
+    painter.text(
+        rect.left_center() + egui::vec2(12.0, 0.0),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.5),
+        color,
+    );
+    if let Some((hint, hint_color)) = hint {
+        painter.text(
+            rect.right_center() - egui::vec2(12.0, 0.0),
+            Align2::RIGHT_CENTER,
+            hint,
+            FontId::proportional(12.0),
+            hint_color,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn text_w(ui: &egui::Ui, text: &str, size: f32, strong: bool) -> f32 {
+    let font = if strong {
+        FontId::new(size, egui::FontFamily::Name(SEMI.into()))
+    } else {
+        FontId::proportional(size)
+    };
+    ui.painter()
+        .layout_no_wrap(text.to_string(), font, Color32::WHITE)
+        .size()
+        .x
+}
+
+fn clip_text(ui: &egui::Ui, text: &str, size: f32, strong: bool, max_w: f32) -> String {
+    if text_w(ui, text, size, strong) <= max_w {
+        return text.to_string();
+    }
+    let mut s = text.to_string();
+    while !s.is_empty() && text_w(ui, &format!("{s}…"), size, strong) > max_w {
+        s.pop();
+    }
+    format!("{}…", s.trim_end())
+}
+
+fn mmss(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+/// Nama pendek sumber pemutar dari app id SMTC. App id tak dikenal dipakai apa
+/// adanya (dipotong oleh `clip_text` di menu).
+fn app_label(app_id: &str) -> String {
+    let id = app_id.to_lowercase();
+    let known = [
+        ("chrome", "Chrome"),
+        ("msedge", "Edge"),
+        ("brave", "Brave"),
+        ("opera", "Opera"),
+        ("vivaldi", "Vivaldi"),
+        ("firefox", "Firefox"),
+        ("spotify", "Spotify"),
+        ("foobar", "foobar2000"),
+        ("musicbee", "MusicBee"),
+        ("aimp", "AIMP"),
+        ("tidal", "TIDAL"),
+        ("deezer", "Deezer"),
+        ("amazon", "Amazon Music"),
+        ("wmplayer", "Windows Media Player"),
+        ("zunemusic", "Groove Music"),
+        ("applemusic", "Apple Music"),
+    ];
+    for (needle, name) in known {
+        if id.contains(needle) {
+            return name.to_string();
+        }
+    }
+    app_id.rsplit(['\\', '/', '.']).next().unwrap_or(app_id).to_string()
+}
+
+/// Skala isi panel "lirik tidak ditemukan": penuh di area >= 290 pt,
+/// menyusut sampai 0,72 di area sempit.
+fn panel_scale(area_h: f32) -> f32 {
+    (area_h / 290.0).clamp(0.72, 1.0)
+}
+
+fn fade(c: Color32, a: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * a.clamp(0.0, 1.0)) as u8)
+}
+
+/// Ikon kaca pembesar dengan tanda silang di dalamnya, diskalakan bebas.
+fn paint_search_off(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+    let stroke = egui::Stroke::new(size * 0.075, color);
+    let c = center - egui::vec2(size * 0.05, size * 0.05);
+    let r = size * 0.32;
+    painter.circle_stroke(c, r, stroke);
+    let d = r * std::f32::consts::FRAC_1_SQRT_2;
+    painter.line_segment(
+        [
+            c + egui::vec2(d * 1.25, d * 1.25),
+            c + egui::vec2(d * 1.95, d * 1.95),
+        ],
+        stroke,
+    );
+    let x = r * 0.45;
+    painter.line_segment([c + egui::vec2(-x, -x), c + egui::vec2(x, x)], stroke);
+    painter.line_segment([c + egui::vec2(x, -x), c + egui::vec2(-x, x)], stroke);
+}
+
+/// Dialog buka file Windows (comdlg32), tanpa dependency baru.
+fn pick_lrc(owner: windows::Win32::Foundation::HWND) -> Option<std::path::PathBuf> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let filter: Vec<u16> = "Lirik (*.lrc)\0*.lrc\0Semua file\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut buf = vec![0u16; 32 * 1024];
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if !ok.as_bool() {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    (len > 0).then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+}
+
+/// File .lrc kadang UTF-16 (BOM) atau UTF-8 (dengan/tanpa BOM).
+fn decode_lrc(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Pesan panel. `copy()` mengembalikan judul dan deskripsi persis mockup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelState {
+    Loading,
+    Missing,
+    Failed,
+}
+
+impl PanelState {
+    fn from_lookup(l: &Lookup) -> Option<Self> {
+        match l {
+            Lookup::Found(_) => None,
+            Lookup::Loading => Some(Self::Loading),
+            Lookup::Missing => Some(Self::Missing),
+            Lookup::Failed => Some(Self::Failed),
+        }
+    }
+
+    fn copy(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Loading => ("Mencari lirik…", "Menghubungi LRCLIB untuk lagu ini."),
+            Self::Missing => (
+                "Lirik tidak ditemukan",
+                "Lagu ini belum ada di LRCLIB. Coba cari dengan judul lain, atau buka file .lrc sendiri.",
+            ),
+            Self::Failed => (
+                "Tidak bisa menghubungi LRCLIB",
+                "Periksa koneksi lalu coba lagi.",
+            ),
+        }
+    }
+
+    fn into_lookup(self) -> Lookup {
+        match self {
+            Self::Loading => Lookup::Loading,
+            Self::Missing => Lookup::Missing,
+            Self::Failed => Lookup::Failed,
+        }
+    }
+}
+
+/// Satu hasil pencarian: judul + artis · album, durasi, badge jenis lirik.
+fn search_row(ui: &mut egui::Ui, rec: &Record, selected: bool) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 58.0), egui::Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 10.0, MENU_HOVER);
+        painter.rect_stroke(
+            rect,
+            10.0,
+            egui::Stroke::new(1.0, MINT),
+            egui::StrokeKind::Inside,
+        );
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 10.0, ROW_HOVER);
+    }
+
+    let karaoke = rec.amll_id.is_some();
+    let synced = rec.synced().is_some();
+    let badge_text = if karaoke {
+        "Karaoke"
+    } else if synced {
+        "Tersinkron"
+    } else {
+        "Teks biasa"
+    };
+    let synced = synced || karaoke;
+    let bw = text_w(ui, badge_text, 11.5, false) + 16.0;
+    let badge = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - 12.0 - bw, rect.center().y - 11.0),
+        egui::vec2(bw, 22.0),
+    );
+    painter.rect_filled(badge, 6.0, if synced { MINT_14 } else { PANEL_LINE });
+    painter.text(
+        badge.center(),
+        Align2::CENTER_CENTER,
+        badge_text,
+        FontId::proportional(11.5),
+        if synced { MINT } else { NEXT_FG },
+    );
+
+    let dur_x = badge.left() - 10.0;
+    if rec.duration > 0.0 {
+        painter.text(
+            egui::pos2(dur_x, rect.center().y),
+            Align2::RIGHT_CENTER,
+            mmss(rec.duration),
+            FontId::proportional(12.0),
+            DIM,
+        );
+    }
+
+    let text_right = dur_x - text_w(ui, "00:00", 12.0, false) - 12.0;
+    let max_w = (text_right - rect.left() - 12.0).max(40.0);
+    painter.text(
+        egui::pos2(rect.left() + 12.0, rect.center().y - 10.0),
+        Align2::LEFT_CENTER,
+        clip_text(ui, &rec.track_name, 14.0, true, max_w),
+        FontId::new(14.0, egui::FontFamily::Name(SEMI.into())),
+        FG,
+    );
+    let sub = if rec.album_name.is_empty() {
+        rec.artist_name.clone()
+    } else {
+        format!("{} · {}", rec.artist_name, rec.album_name)
+    };
+    painter.text(
+        egui::pos2(rect.left() + 12.0, rect.center().y + 11.0),
+        Align2::LEFT_CENTER,
+        clip_text(ui, &sub, 12.0, false, max_w),
+        FontId::proportional(12.0),
+        DIM,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn pill(
+    ui: &mut egui::Ui,
+    id: &str,
+    rect: egui::Rect,
+    label: &str,
+    bg: Color32,
+    fg: Color32,
+    enabled: bool,
+) -> bool {
+    let resp = ui.interact(rect, ui.scope_id().with(id), egui::Sense::click());
+    let hovered = enabled && resp.hovered();
+    let fill = if !enabled {
+        Color32::from_rgb(0x21, 0x24, 0x2c)
+    } else if hovered {
+        Color32::from_rgb(0x2c, 0x31, 0x3e)
+    } else {
+        bg
+    };
+    ui.painter().rect_filled(rect, 10.0, fill);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::new(13.5, egui::FontFamily::Name(SEMI.into())),
+        if enabled { fg } else { DIM },
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && enabled
+}
+
+fn chip(ui: &mut egui::Ui, rect: egui::Rect, label: &str, active: bool) -> bool {
+    let resp = ui.interact(rect, ui.scope_id().with(("chip", label)), egui::Sense::click());
+    let bg = if active {
+        MINT_14
+    } else if resp.hovered() {
+        Color32::from_rgb(0x2c, 0x31, 0x3e)
+    } else {
+        MENU_HOVER
+    };
+    ui.painter().rect_filled(rect, 16.0, bg);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.5),
+        if active { MINT } else { NEXT_FG },
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn menu_sep(ui: &mut egui::Ui) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 6.0), egui::Sense::hover());
+    ui.painter().hline(
+        (rect.left() + 6.0)..=(rect.right() - 6.0),
+        rect.center().y,
+        egui::Stroke::new(1.0, MENU_LINE),
+    );
+}
+
+/// Jumlah slot lirik: 3 sebelum & 3 sesudah baris aktif.
+const SLOTS: usize = 7;
+const CENTER: usize = SLOTS / 2;
+
+/// Skala font per jarak dari baris aktif.
+fn slot_scale(dist: usize) -> f32 {
+    match dist {
+        0 => 1.0,
+        1 => 0.68,
+        2 => 0.56,
+        _ => 0.46,
+    }
+}
+
+/// Hasil bungkus satu slot lirik. Dihitung ulang hanya saat teks, ukuran, atau
+/// lebar berubah supaya tiap frame tidak mengukur teks yang sama berulang.
+struct WrapCache {
+    text: String,
+    size_bits: u32,
+    max_w_bits: u32,
+    lines: Vec<String>,
+}
+
+impl Default for WrapCache {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            size_bits: 0,
+            max_w_bits: 0,
+            lines: Vec::new(),
+        }
+    }
+}
+
+impl WrapCache {
+    fn update(
+        &mut self,
+        ctx: &egui::Context,
+        text: &str,
+        size: f32,
+        bold: bool,
+        max_w: f32,
+    ) {
+        let stale = self.text != text
+            || self.size_bits != size.to_bits()
+            || self.max_w_bits != max_w.to_bits();
+        if stale {
+            let lines = wrap_text_lines(ctx, text, size, bold, max_w);
+            self.lines.clear();
+            self.lines.extend(lines);
+            self.text.clear();
+            self.text.push_str(text);
+            self.size_bits = size.to_bits();
+            self.max_w_bits = max_w.to_bits();
+        }
     }
 }
 
@@ -86,38 +934,237 @@ struct App {
     snap: Snapshot,
     rx: Receiver<Snapshot>,
     cmd_tx: Sender<Command>,
-    lyrics: Arc<ArcSwap<Option<Lyrics>>>,
+    lyrics: Arc<ArcSwap<Lookup>>,
     current: Option<TrackKey>,
     hidden: bool,
     menu: Option<egui::Pos2>,
+    /// Submenu yang sedang terbuka (warna/font/baris).
+    menu_sub: Option<MenuSub>,
+    /// Menu dihitung per frame; frame pertama dipakai untuk menunggu fokus.
+    menu_frames: u32,
+    /// Waktu menu terakhir ditutup karena kehilangan fokus (bukan Esc/klik).
+    /// Klik pada tombol ⋮ tepat setelahnya adalah bagian dari aksi tutup itu
+    /// sendiri, jadi diabaikan supaya menu tidak langsung terbuka lagi.
+    menu_closed_at: Option<Instant>,
+    /// Tinggi isi menu hasil pengukuran frame lalu (window mengikutinya).
+    menu_h: f32,
+    /// Status mode/font saat terakhir auto-fit tinggi window.
+    fit_key: Option<(bool, u8, i32)>,
+    /// Keluar diminta dari menu (viewport menu tidak boleh menutup dirinya).
+    quit: bool,
+    /// WindowLevel dikirim sekali di frame pertama (builder hanya set always-on-top).
+    level_applied: bool,
+    /// Teks slot lirik yang sedang tampil; `CENTER` = baris aktif.
+    shown: [String; SLOTS],
+    prev_shown: [String; SLOTS],
+    /// Romanisasi resmi dari provider (TTML `x-roman`), sejajar dengan `shown`.
+    shown_roman: [Option<String>; SLOTS],
+    prev_shown_roman: [Option<String>; SLOTS],
+    /// Teks yang benar-benar digambar (sudah diromaniisasi bila perlu).
+    /// Dihitung sekali saat baris berganti, bukan tiap frame.
+    shown_disp: [String; SLOTS],
+    prev_shown_disp: [String; SLOTS],
+    /// Nilai `romanize` saat `shown_disp` dibuat; berubah = hitung ulang.
+    disp_romanize: bool,
+    /// Hasil bungkus teks, dipakai ulang selama teks/ukuran/lebar sama.
+    wrap: [WrapCache; SLOTS],
+    prev_wrap: [WrapCache; SLOTS],
+    line_t0: Instant,
+    /// Indeks baris aktif terakhir dan posisi gulir vertikal (px) saat ubah offset.
+    active_idx: Option<usize>,
+    scroll_y: f32,
+    last_scroll_frame: Instant,
+    last_offset_at: Option<Instant>,
+    /// Kapan terakhir lagu benar-benar diputar (untuk auto-hide saat jeda).
+    last_playing: Instant,
+    /// Lirik lagu ini dipilih manual (cari/buka file/ambil ulang sumber).
+    manual: bool,
+    /// Pesan singkat di bawah layar: (teks, waktu mulai, durasi detik).
+    toast: Option<(String, Instant, f32)>,
+    /// Sesumber pemutar live (dari thread media), untuk menu pilih sumber.
+    sessions: Arc<ArcSwap<Vec<SessionInfo>>>,
+    /// App id pilihan user; dibaca thread media tiap putaran.
+    source: Arc<ArcSwap<Option<String>>>,
+    search_win: SearchWin,
+    sync_win: SyncWin,
+    search_tx: Sender<(u64, Option<Vec<Record>>)>,
+    search_rx: Receiver<(u64, Option<Vec<Record>>)>,
+    /// Nomor pencarian terakhir; hasil dengan nomor lama dibuang.
+    search_gen: u64,
+    /// Nomor lookup lirik terakhir; fetch lama yang selesai terlambat tidak
+    /// boleh menimpa hasil lagu yang sudah berganti.
+    lookup_gen: Arc<AtomicU64>,
+    /// Pesan galat kecil di panel (file .lrc tidak valid), tampil 4 detik.
+    file_msg: Option<(String, Instant)>,
+    /// Saklar dev `FL_FORCE_LOOKUP` untuk memaksa state panel saat probe.
+    forced: Option<PanelState>,
+    /// Jarak kursor ke pojok window saat drag mulai (poin logis). `None` = tidak
+    /// sedang menggeser. Dipakai drag manual supaya window boleh melewati tepi
+    /// atas layar; sistem move loop bawaan Windows menahannya di y=0.
+    drag_anchor: Option<egui::Vec2>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LyricFilter {
+    All,
+    Synced,
+    Plain,
+}
+
+/// Submenu yang sedang terbuka di dalam menu.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuSub {
+    Color,
+    Font,
+    Rows,
+}
+
+struct SearchWin {
+    open: bool,
+    query: String,
+    results: Vec<Record>,
+    /// Indeks di `results`, bukan indeks baris yang terlihat.
+    selected: Option<usize>,
+    filter: LyricFilter,
+    busy: bool,
+    failed: bool,
+    focus: bool,
+    /// Posisi awal hanya dikirim sekali; setelah itu user bebas menggeser.
+    placed: bool,
+}
+
+impl Default for SearchWin {
+    fn default() -> Self {
+        Self {
+            open: false,
+            query: String::new(),
+            results: Vec::new(),
+            selected: None,
+            filter: LyricFilter::All,
+            busy: false,
+            failed: false,
+            focus: false,
+            placed: false,
+        }
+    }
+}
+
+/// Jendela "Sinkronkan Lirik": stempel baris teks biasa mengikuti lagu.
+struct SyncWin {
+    open: bool,
+    lines: Vec<String>,
+    stamps: Vec<Option<Duration>>,
+    /// Indeks baris yang menunggu stempel berikutnya.
+    next: usize,
+    placed: bool,
+    track: Option<TrackKey>,
+    title: String,
+}
+
+impl Default for SyncWin {
+    fn default() -> Self {
+        Self {
+            open: false,
+            lines: Vec::new(),
+            stamps: Vec::new(),
+            next: 0,
+            placed: false,
+            track: None,
+            title: String::new(),
+        }
+    }
+}
+
+/// Bentuk LRC `[mm:ss.xx]teks` dari baris + stempel. Baris yang belum
+/// distempel dilewati supaya pengguna boleh berhenti di tengah lagu.
+fn lrc_from_stamps(lines: &[String], stamps: &[Option<Duration>]) -> String {
+    let mut out = String::new();
+    for (line, stamp) in lines.iter().zip(stamps) {
+        let Some(at) = stamp else { continue };
+        let ms = at.as_millis();
+        out.push_str(&format!(
+            "[{:02}:{:02}.{:02}]{}\n",
+            ms / 60_000,
+            ms % 60_000 / 1000,
+            ms % 1000 / 10,
+            line
+        ));
+    }
+    out
 }
 
 impl App {
     fn new(cfg: Config) -> Self {
         let (snap_tx, snap_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        media::spawn(snap_tx, cmd_rx, cfg.apps.clone());
+        let (search_tx, search_rx) = mpsc::channel();
+        let source = Arc::new(ArcSwap::from_pointee(cfg.source_app.clone()));
+        let sessions = Arc::new(ArcSwap::from_pointee(Vec::new()));
+        // Kunci awal = config saat startup: auto-fit hanya saat mode/font
+        // berubah setelah ini, bukan menimpa tinggi yang user simpan.
+        let fit_key = Some((cfg.karaoke, cfg.lines_shown, cfg.font_size as i32));
+        media::spawn(
+            snap_tx,
+            cmd_rx,
+            source.clone(),
+            sessions.clone(),
+        );
         Self {
             cfg,
             clock: PlayClock::new(),
             snap: Snapshot::none(),
             rx: snap_rx,
             cmd_tx,
-            lyrics: Arc::new(ArcSwap::from_pointee(None)),
+            lyrics: Arc::new(ArcSwap::from_pointee(Lookup::Missing)),
             current: None,
             hidden: false,
             menu: None,
+            menu_sub: None,
+            menu_frames: 0,
+            menu_closed_at: None,
+            menu_h: 480.0,
+            fit_key,
+            quit: false,
+            level_applied: false,
+            shown: std::array::from_fn(|_| String::new()),
+            prev_shown: std::array::from_fn(|_| String::new()),
+            shown_roman: std::array::from_fn(|_| None),
+            prev_shown_roman: std::array::from_fn(|_| None),
+            shown_disp: std::array::from_fn(|_| String::new()),
+            prev_shown_disp: std::array::from_fn(|_| String::new()),
+            disp_romanize: false,
+            wrap: std::array::from_fn(|_| WrapCache::default()),
+            prev_wrap: std::array::from_fn(|_| WrapCache::default()),
+            line_t0: Instant::now(),
+            active_idx: None,
+            scroll_y: 0.0,
+            last_scroll_frame: Instant::now(),
+            last_offset_at: None,
+            last_playing: Instant::now(),
+            manual: false,
+            toast: None,
+            sessions,
+            source,
+            search_win: SearchWin::default(),
+            sync_win: SyncWin::default(),
+            search_tx,
+            search_rx,
+            search_gen: 0,
+            lookup_gen: Arc::new(AtomicU64::new(0)),
+            file_msg: None,
+            drag_anchor: None,
+            forced: match std::env::var("FL_FORCE_LOOKUP").as_deref() {
+                Ok("loading") => Some(PanelState::Loading),
+                Ok("missing") => Some(PanelState::Missing),
+                Ok("failed") => Some(PanelState::Failed),
+                _ => None,
+            },
         }
     }
 
     fn on_snapshot(&mut self, ctx: &egui::Context, s: Snapshot) {
         let key = if s.has_track() {
-            let (title, artist) = clean_title(&s.title);
-            let artist = if s.artist.is_empty() {
-                artist.unwrap_or_default()
-            } else {
-                s.artist.clone()
-            };
+            let (title, artist) = parse_track(&s.title, &s.artist);
             Some(TrackKey {
                 title,
                 artist,
@@ -128,24 +1175,73 @@ impl App {
             None
         };
 
-        if key != self.current {
+        // Bandingkan identitas stabil (judul|artis), bukan TrackKey penuh:
+        // album/durasi dari SMTC bisa datang belakangan atau berubah sedikit
+        // dan kalau ikut dibandingkan, offset lagu ter-reset dan lirik
+        // di-fetch ulang di tengah lagu.
+        let changed = key.as_ref().map(Self::offset_key)
+            != self.current.as_ref().map(Self::offset_key);
+        if changed {
             self.current = key.clone();
             self.clock.reset();
             self.hidden = false;
-            self.lyrics.store(Arc::new(None));
+            self.manual = false;
+            self.active_idx = None;
+            self.scroll_y = 0.0;
+            self.last_offset_at = None;
+            // Offset tersimpan per lagu; lagu baru tanpa catatan = 0.
+            self.cfg.offset_ms = key
+                .as_ref()
+                .and_then(|k| self.cfg.track_offsets.get(&Self::offset_key(k)).copied())
+                .unwrap_or(0);
+            let seq = self.lookup_gen.fetch_add(1, Ordering::Relaxed);
+            self.lyrics.store(Arc::new(Lookup::Loading));
             if let Some(key) = key {
-                let slot = self.lyrics.clone();
-                let ctx = ctx.clone();
-                std::thread::spawn(move || {
-                    let got = fetch_lyrics(&key);
-                    slot.store(Arc::new(got));
-                    ctx.request_repaint();
-                });
+                if let Some(forced) = self.forced {
+                    self.lyrics.store(Arc::new(forced.into_lookup()));
+                } else {
+                    let slot = self.lyrics.clone();
+                    let ctx = ctx.clone();
+                    let lookup_gen = self.lookup_gen.clone();
+                    let want_roman = self.cfg.romanize;
+                    std::thread::spawn(move || {
+                        let mut got = fetch_lyrics(&key);
+                        // Romanisasi aktif tapi sumber lirik (LRC) tidak
+                        // menyimpan bacaan resmi: ambil TTML AMLL yang
+                        // membawa `x-roman`.
+                        if want_roman
+                            && let Lookup::Found(l) = &got
+                            && !l.lines.iter().any(|ln| ln.roman.is_some())
+                            && let Lookup::Found(al) = lyrics::fetch_from("amll", &key)
+                            && al.lines.iter().any(|ln| ln.roman.is_some())
+                        {
+                            got = Lookup::Found(al);
+                        }
+                        // Hanya simpan kalau ini masih lookup terbaru; fetch
+                        // lagu lama yang selesai terlambat diabaikan.
+                        if lookup_gen.load(Ordering::Relaxed) == seq + 1 {
+                            slot.store(Arc::new(got));
+                            ctx.request_repaint();
+                        }
+                    });
+                }
             }
         }
 
+        // Saat lagu baru mulai, LastUpdatedTime bisa masih milik lagu lama.
+        // Mengekstrapolasi staleness itu membuat lirik melompat jauh ke depan
+        // lalu terkoreksi 1-2 detik kemudian. Untuk snapshot pertama lagu baru,
+        // pakai posisi apa adanya.
+        let stale = if changed {
+            Duration::ZERO
+        } else {
+            s.staleness
+        };
         self.clock
-            .reanchor(s.position, s.staleness, s.playing, Instant::now());
+            .reanchor(s.position, stale, s.playing, Instant::now());
+        if s.playing {
+            self.last_playing = Instant::now();
+        }
         self.snap = s;
     }
 
@@ -154,8 +1250,34 @@ impl App {
         Duration::from_millis(raw.max(0) as u64)
     }
 
+    /// Kunci offset per lagu; album/durasi diabaikan supaya stabil.
+    fn offset_key(k: &TrackKey) -> String {
+        format!("{}|{}", k.title.to_lowercase(), k.artist.to_lowercase())
+    }
+
     fn bump_offset(&mut self, delta: i64) {
         self.cfg.offset_ms = (self.cfg.offset_ms + delta).clamp(-30_000, 30_000);
+        if let Some(k) = self.current.as_ref() {
+            self.cfg
+                .track_offsets
+                .insert(Self::offset_key(k), self.cfg.offset_ms);
+        }
+        self.last_offset_at = Some(Instant::now());
+        self.toast = Some((
+            format!("offset {:+.1} dtk", self.cfg.offset_ms as f32 / 1000.0),
+            Instant::now(),
+            1.6,
+        ));
+        self.cfg.save();
+    }
+
+    fn reset_offset(&mut self) {
+        self.cfg.offset_ms = 0;
+        if let Some(k) = self.current.as_ref() {
+            self.cfg.track_offsets.remove(&Self::offset_key(k));
+        }
+        self.last_offset_at = Some(Instant::now());
+        self.toast = Some(("offset direset".into(), Instant::now(), 1.6));
         self.cfg.save();
     }
 
@@ -164,245 +1286,2611 @@ impl App {
         self.cfg.save();
     }
 
-    fn cycle_color(&mut self) {
-        const PALETTE: [&str; 6] = ["#FFD84A", "#FFFFFF", "#5BE7FF", "#7DFF8A", "#FF8AC8", "#FFA24A"];
-        let idx = PALETTE
-            .iter()
-            .position(|c| *c == self.cfg.text_color)
-            .unwrap_or(0);
-        self.cfg.text_color = PALETTE[(idx + 1) % PALETTE.len()].to_string();
-        self.cfg.save();
-    }
-
     fn reload_lyrics(&mut self) {
         if let Some(key) = self.current.clone() {
             let _ = std::fs::remove_file(lyrics::cache_path(&key));
         }
         self.current = None;
+        self.lyrics.store(Arc::new(Lookup::Loading));
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let small = |ui: &mut egui::Ui, label: &str| {
-                ui.add(egui::Button::new(label).min_size(egui::vec2(26.0, 24.0)))
-                    .clicked()
-            };
-
-            if small(ui, "⏮") {
-                let _ = self.cmd_tx.send(Command::Prev);
-            }
-            let icon = if self.snap.playing { "⏸" } else { "▶" };
-            if small(ui, icon) {
-                let _ = self.cmd_tx.send(Command::Toggle);
-            }
-            if small(ui, "⏭") {
-                let _ = self.cmd_tx.send(Command::Next);
-            }
-            if small(ui, "⏩") {
-                let _ = self.cmd_tx.send(Command::Forward10);
-            }
-            if small(ui, "⟳") {
-                self.reload_lyrics();
-            }
-            if small(ui, "▲") {
-                self.bump_offset(100);
-            }
-            if small(ui, "▼") {
-                self.bump_offset(-100);
-            }
-            if small(ui, "A+") {
-                self.bump_font(2.0);
-            }
-            if small(ui, "A-") {
-                self.bump_font(-2.0);
-            }
-            if small(ui, "●") {
-                self.cycle_color();
-            }
-
-            let drag_w = (ui.available_width() - 86.0).max(0.0);
-            let (rect, resp) =
-                ui.allocate_exact_size(egui::vec2(drag_w, 24.0), egui::Sense::drag());
-            if resp.drag_started() || (resp.is_pointer_button_down_on() && resp.hovered()) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
-            let _ = rect;
-
-            if small(ui, "–") {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            }
-            if small(ui, "□") {
-                let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
-            }
-            if small(ui, "✕") {
-                if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
-                    self.cfg.pos = (r.min.x, r.min.y);
-                    self.cfg.width = r.width();
-                    self.cfg.height = r.height();
-                }
-                self.cfg.save();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    /// Ambil ulang lirik lagu aktif dari satu sumber pilihan user.
+    fn refetch_from(&mut self, ctx: &egui::Context, name: &str) {
+        let Some(key) = self.current.clone() else {
+            return;
+        };
+        self.manual = true;
+        self.lyrics.store(Arc::new(Lookup::Loading));
+        let seq = self.lookup_gen.fetch_add(1, Ordering::Relaxed);
+        let slot = self.lyrics.clone();
+        let ctx = ctx.clone();
+        let lookup_gen = self.lookup_gen.clone();
+        let name = name.to_string();
+        std::thread::spawn(move || {
+            let got = lyrics::fetch_from(&name, &key);
+            if lookup_gen.load(Ordering::Relaxed) == seq + 1 {
+                slot.store(Arc::new(got));
+                ctx.request_repaint();
             }
         });
     }
 
-    fn draw_text(&self, ui: &egui::Ui, center: egui::Pos2, size: f32, text: &str, color: Color32) {
-        let painter = ui.painter();
-        let font = FontId::proportional(size);
-        for (dx, dy) in OUTLINE {
-            painter.text(
-                center + egui::vec2(dx, dy),
-                Align2::CENTER_CENTER,
-                text,
-                font.clone(),
-                Color32::BLACK,
-            );
+    /// Aktifkan/nonaktifkan romanisasi. Saat aktif, tarik TTML AMLL yang
+    /// membawa romanisasi resmi (`x-roman`) bila lirik sekarang belum punya.
+    fn set_romanize(&mut self, ctx: &egui::Context, on: bool) {
+        self.cfg.romanize = on;
+        self.cfg.save();
+        if on {
+            self.fetch_roman_from_amll(ctx);
         }
-        painter.text(center, Align2::CENTER_CENTER, text, font, color);
     }
 
-    fn lyrics_ui(&mut self, ui: &mut egui::Ui) {
-        let rect = ui.available_rect_before_wrap();
+    /// Lirik biasa (LRC) tidak menyimpan bacaan resmi; AMLL mengirim
+    /// `ttm:role="x-roman"` yang jauh lebih akurat daripada kamus kakasi.
+    fn fetch_roman_from_amll(&mut self, ctx: &egui::Context) {
+        let Some(key) = self.current.clone() else {
+            return;
+        };
+        match &**self.lyrics.load() {
+            Lookup::Loading => return,
+            Lookup::Found(l) if l.lines.iter().any(|ln| ln.roman.is_some()) => return,
+            _ => {}
+        }
+        let seq = self.lookup_gen.fetch_add(1, Ordering::Relaxed);
+        let slot = self.lyrics.clone();
+        let ctx = ctx.clone();
+        let lookup_gen = self.lookup_gen.clone();
+        std::thread::spawn(move || {
+            if let Lookup::Found(l) = lyrics::fetch_from("amll", &key) {
+                // Jangan timpa lirik kalau AMLL tidak membawa romanisasi.
+                if l.lines.iter().any(|ln| ln.roman.is_some())
+                    && lookup_gen.load(Ordering::Relaxed) == seq + 1
+                {
+                    slot.store(Arc::new(Lookup::Found(l)));
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    /// Bersihkan cache lirik lalu cari ulang lagu aktif.
+    fn clear_lyrics_cache(&mut self, ctx: &egui::Context) {
+        lyrics::clear_cache();
+        self.retry_lookup(ctx);
+    }
+
+    /// Ulangi lookup lagu aktif tanpa menghapus cache.
+    fn retry_lookup(&mut self, ctx: &egui::Context) {
+        let Some(key) = self.current.clone() else {
+            return;
+        };
+        self.lyrics.store(Arc::new(Lookup::Loading));
+        let seq = self.lookup_gen.fetch_add(1, Ordering::Relaxed);
+        let slot = self.lyrics.clone();
+        let ctx = ctx.clone();
+        let lookup_gen = self.lookup_gen.clone();
+        std::thread::spawn(move || {
+            let got = fetch_lyrics(&key);
+            if lookup_gen.load(Ordering::Relaxed) == seq + 1 {
+                slot.store(Arc::new(got));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Baca file .lrc pilihan user, simpan ke cache lagu aktif, tampilkan.
+    fn load_lrc_file(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let bytes = std::fs::read(path).map_err(|_| "File tidak bisa dibaca.".to_string())?;
+        let text = decode_lrc(&bytes);
+        let Some(mut lines) = lyrics::parse_checked(&text) else {
+            return Err("File .lrc tidak punya timestamp yang bisa dipakai.".into());
+        };
+        lines.source = "File .lrc".into();
+        if let Some(key) = &self.current {
+            lyrics::save_lrc(key, &text, "File .lrc");
+        }
+        self.lyrics.store(Arc::new(Lookup::Found(lines)));
+        self.manual = true;
+        Ok(())
+    }
+
+    fn open_lrc_dialog(&mut self) {
+        let Some(owner) = hit::hwnd() else {
+            return;
+        };
+        let Some(path) = pick_lrc(owner) else {
+            return;
+        };
+        self.file_msg = match self.load_lrc_file(&path) {
+            Ok(()) => None,
+            Err(msg) => Some((msg, Instant::now())),
+        };
+    }
+
+    /// Pilih sesi SMTC mana yang dipakai. `None` = ikuti sesi yang sedang
+    /// diputar (perilaku bawaan).
+    fn set_source(&mut self, app_id: Option<String>) {
+        self.cfg.source_app = app_id.clone();
+        self.cfg.save();
+        self.source.store(Arc::new(app_id));
+    }
+
+    fn set_topmost(&mut self, on: bool) {
+        self.cfg.topmost = on;
+        // Diterapkan mulai frame berikutnya di `ui()`: perintah window harus
+        // dikirim dari viewport lirik, bukan dari viewport menu.
+        self.level_applied = false;
+        self.cfg.save();
+    }
+
+    /// Buka jendela Cari Lagu (tombol cari / Ctrl+F / menu).
+    fn open_search(&mut self) {
+        let w = &mut self.search_win;
+        w.open = true;
+        w.focus = true;
+        // Selalu isi dengan lagu yang sedang diputar, bukan sisa pencarian lama.
+        w.query = self
+            .current
+            .as_ref()
+            .map(|k| format!("{} {}", k.title, k.artist).trim().to_string())
+            .unwrap_or_default();
+        w.results.clear();
+        w.selected = None;
+        // Jendela tidak kosong saat dibuka: langsung cari lagu yang diputar.
+        if !w.query.is_empty() {
+            self.start_search();
+        }
+    }
+
+    fn start_search(&mut self) {
+        let query = self.search_win.query.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        self.search_win.busy = true;
+        self.search_win.failed = false;
+        self.search_gen = self.search_gen.wrapping_add(1);
+        let seq = self.search_gen;
+        let tx = self.search_tx.clone();
+        let duration = self.current.as_ref().and_then(|k| k.duration_s);
+        std::thread::spawn(move || {
+            // LRCLIB (line-sync) + AMLL (karaoke), digabung dalam satu daftar.
+            let mut got_any = false;
+            let mut list = Vec::new();
+            if let Some(mut r) = lyrics::search_records(&query) {
+                got_any = true;
+                list.append(&mut r);
+            }
+            if let Some(mut a) = lyrics::search_amll(&query) {
+                got_any = true;
+                list.append(&mut a);
+            }
+            lyrics::rank_records(&mut list, &query, duration);
+            let _ = tx.send((seq, got_any.then_some(list)));
+        });
+    }
+
+    /// Pakai hasil pilihan: simpan ke cache lagu ini lalu tampilkan.
+    fn apply_search_pick(&mut self, ctx: &egui::Context) {
+        let Some(rec) = self
+            .search_win
+            .selected
+            .and_then(|i| self.search_win.results.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        // Hasil teks biasa tidak bisa ditampilkan langsung; buka jendela
+        // sinkronisasi supaya user bisa menstempel baris sambil lagu berjalan.
+        if rec.synced().is_none() && rec.amll_id.is_none() {
+            if let Some(plain) = rec.plain() {
+                self.open_sync(plain);
+            }
+            return;
+        }
+        let lrc = rec.synced().map(str::to_string);
+        let amll_id = rec.amll_id.clone();
+        self.manual = true;
+        self.search_win.open = false;
+        if let Some(id) = amll_id {
+            self.lyrics.store(Arc::new(Lookup::Loading));
+            let seq = self.lookup_gen.fetch_add(1, Ordering::Relaxed);
+            let slot = self.lyrics.clone();
+            let ctx = ctx.clone();
+            let lookup_gen = self.lookup_gen.clone();
+            std::thread::spawn(move || {
+                let got = lyrics::fetch_amll_id(&id);
+                if lookup_gen.load(Ordering::Relaxed) == seq + 1 {
+                    slot.store(Arc::new(got));
+                    ctx.request_repaint();
+                }
+            });
+            return;
+        }
+        let Some(lrc) = lrc else {
+            return;
+        };
+        if let Some(key) = &self.current {
+            lyrics::save_lrc(key, &lrc, "LRCLIB");
+        }
+        let mut parsed = lyrics::parse_lrc(&lrc);
+        parsed.source = "LRCLIB".into();
+        self.lyrics
+            .store(Arc::new(Lookup::Found(parsed)));
+    }
+
+    /// Buka jendela sinkron untuk lirik teks biasa.
+    fn open_sync(&mut self, plain: &str) {
+        let lines: Vec<String> = plain
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        let title = self
+            .current
+            .as_ref()
+            .map(|k| match k.artist.as_str() {
+                "" => k.title.clone(),
+                a => format!("{} — {}", k.title, a),
+            })
+            .unwrap_or_else(|| "Tanpa lagu aktif".into());
+        self.sync_win = SyncWin {
+            open: true,
+            stamps: vec![None; lines.len()],
+            lines,
+            next: 0,
+            placed: false,
+            track: self.current.clone(),
+            title,
+        };
+    }
+
+    /// Simpan stempel sebagai LRC ke cache lagu lalu tampilkan.
+    fn save_sync(&mut self) {
+        let lrc = lrc_from_stamps(&self.sync_win.lines, &self.sync_win.stamps);
+        if lrc.trim().is_empty() {
+            return;
+        }
+        let key = self.sync_win.track.clone().or_else(|| self.current.clone());
+        if let Some(key) = key {
+            lyrics::save_lrc(&key, &lrc, "Sinkron manual");
+            let mut parsed = lyrics::parse_lrc(&lrc);
+            parsed.source = "Sinkron manual".into();
+            self.lyrics
+                .store(Arc::new(Lookup::Found(parsed)));
+            self.manual = true;
+            self.toast = Some(("lirik tersinkron".into(), Instant::now(), 1.8));
+        }
+        self.sync_win.open = false;
+        self.sync_win.placed = false;
+        self.search_win.open = false;
+    }
+
+    /// Jendela "Sinkronkan Lirik": stempel manual baris teks biasa.
+    fn sync_window(&mut self, ctx: &egui::Context) {
+        if !self.sync_win.open {
+            return;
+        }
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title("Sinkronkan Lirik")
+            .with_inner_size([720.0, 560.0])
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_resizable(false);
+        if !self.sync_win.placed {
+            if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
+                builder = builder.with_position([
+                    ((m.x - 720.0) * 0.5).max(0.0),
+                    ((m.y - 560.0) * 0.5).max(0.0),
+                ]);
+            }
+            self.sync_win.placed = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
+        let mut save = false;
+        let mut cancel = false;
+        let total = self.sync_win.lines.len();
+
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("sync-window"),
+            builder,
+            |ui, _class| {
+                ui.ctx().set_visuals(egui::Visuals::dark());
+                // Input viewport ini, bukan root: jendela sync punya fokus sendiri.
+                let keys = ui.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::Space),
+                        i.key_pressed(egui::Key::Backspace),
+                        i.key_pressed(egui::Key::Enter),
+                        i.key_pressed(egui::Key::Escape),
+                    )
+                });
+                if keys.1 && self.sync_win.next > 0 {
+                    self.sync_win.next -= 1;
+                    self.sync_win.stamps[self.sync_win.next] = None;
+                }
+                if keys.0 && self.sync_win.next < total {
+                    self.sync_win.stamps[self.sync_win.next] =
+                        Some(self.clock.now(Instant::now()));
+                    self.sync_win.next += 1;
+                }
+                if keys.2 && self.sync_win.stamps.iter().any(Option::is_some) {
+                    save = true;
+                }
+                if keys.3 {
+                    cancel = true;
+                }
+
+                let rect = ui.max_rect();
+                let painter = ui.painter();
+                painter.rect_filled(rect, 16.0, PANEL_BG);
+                painter.rect_stroke(
+                    rect,
+                    16.0,
+                    egui::Stroke::new(1.0, PANEL_LINE),
+                    egui::StrokeKind::Inside,
+                );
+
+                // Header
+                let head = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 72.0));
+                let drag = ui.interact(
+                    head,
+                    ui.scope_id().with("sync-head"),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag.drag_started() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                painter.text(
+                    head.left_top() + egui::vec2(16.0, 18.0),
+                    Align2::LEFT_CENTER,
+                    "Sinkronkan Lirik",
+                    FontId::new(15.0, egui::FontFamily::Name(BOLD.into())),
+                    FG,
+                );
+                painter.text(
+                    head.left_top() + egui::vec2(16.0, 42.0),
+                    Align2::LEFT_CENTER,
+                    clip_text(ui, &self.sync_win.title, 12.0, false, rect.width() - 140.0),
+                    FontId::proportional(12.0),
+                    DIM,
+                );
+                let close_rect = egui::Rect::from_min_size(
+                    egui::pos2(head.right() - 48.0, head.top() + 14.0),
+                    egui::vec2(36.0, 36.0),
+                );
+                let cresp = ui.interact(
+                    close_rect,
+                    ui.scope_id().with("sync-close"),
+                    egui::Sense::click(),
+                );
+                if cresp.hovered() {
+                    ui.painter().rect_filled(close_rect, 8.0, MENU_HOVER);
+                }
+                paint_icon(ui.painter(), close_rect, Icon::Close, NEXT_FG);
+                if cresp.clicked() {
+                    cancel = true;
+                }
+                painter.hline(
+                    head.x_range(),
+                    head.bottom() - 0.5,
+                    egui::Stroke::new(1.0, PANEL_LINE),
+                );
+
+                // Status bar + hint
+                let status = format!(
+                    "{} dari {} baris · posisi {:02}:{:02}.{:02}",
+                    self.sync_win.stamps.iter().filter(|s| s.is_some()).count(),
+                    total,
+                    self.position().as_secs() / 60,
+                    self.position().as_secs() % 60,
+                    self.position().subsec_millis() / 10
+                );
+                painter.text(
+                    egui::pos2(rect.left() + 16.0, head.bottom() + 22.0),
+                    Align2::LEFT_CENTER,
+                    status,
+                    FontId::proportional(12.0),
+                    DIM,
+                );
+                painter.text(
+                    egui::pos2(rect.right() - 16.0, head.bottom() + 22.0),
+                    Align2::RIGHT_CENTER,
+                    "Spasi stempel · Backspace undo · Enter simpan · Esc batal",
+                    FontId::proportional(12.0),
+                    DIM,
+                );
+
+                let foot = egui::Rect::from_min_size(
+                    egui::pos2(rect.left(), rect.bottom() - 64.0),
+                    egui::vec2(rect.width(), 64.0),
+                );
+                painter.hline(
+                    foot.x_range(),
+                    foot.top() + 0.5,
+                    egui::Stroke::new(1.0, PANEL_LINE),
+                );
+                let list = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 12.0, head.bottom() + 40.0),
+                    egui::pos2(rect.right() - 12.0, foot.top() - 4.0),
+                );
+                let mut pick: Option<usize> = None;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("sync-list")
+                        .show(ui, |ui| {
+                            for i in 0..total {
+                                let stamp = self.sync_win.stamps[i];
+                                let is_next = i == self.sync_win.next;
+                                let (row, resp) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 32.0),
+                                    egui::Sense::click(),
+                                );
+                                if is_next {
+                                    ui.painter().rect_filled(row, 8.0, MINT_14);
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(row, 8.0, ROW_HOVER);
+                                }
+                                let color = if stamp.is_some() {
+                                    FG
+                                } else if is_next {
+                                    MINT
+                                } else {
+                                    DIM
+                                };
+                                let time = stamp
+                                    .map(|d| {
+                                        format!(
+                                            "{:02}:{:02}.{:02}",
+                                            d.as_secs() / 60,
+                                            d.as_secs() % 60,
+                                            d.subsec_millis() / 10
+                                        )
+                                    })
+                                    .unwrap_or_else(|| "  --:--.--".into());
+                                ui.painter().text(
+                                    egui::pos2(row.left() + 12.0, row.center().y),
+                                    Align2::LEFT_CENTER,
+                                    time,
+                                    FontId::proportional(12.0),
+                                    if stamp.is_some() { MINT } else { DIM },
+                                );
+                                ui.painter().text(
+                                    egui::pos2(row.left() + 92.0, row.center().y),
+                                    Align2::LEFT_CENTER,
+                                    clip_text(ui, &self.sync_win.lines[i], 13.5, is_next, row.width() - 110.0),
+                                    FontId::new(
+                                        13.5,
+                                        egui::FontFamily::Name(if is_next { BOLD } else { SEMI }.into()),
+                                    ),
+                                    color,
+                                );
+                                if is_next {
+                                    resp.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if resp.clicked() {
+                                    pick = Some(i);
+                                }
+                            }
+                        });
+                });
+                if let Some(i) = pick {
+                    self.sync_win.next = i;
+                }
+
+                let batal = egui::Rect::from_min_size(
+                    egui::pos2(foot.right() - 16.0 - 88.0, foot.center().y - 20.0),
+                    egui::vec2(88.0, 40.0),
+                );
+                let simpan = egui::Rect::from_min_size(
+                    egui::pos2(batal.left() - 10.0 - 150.0, foot.center().y - 20.0),
+                    egui::vec2(150.0, 40.0),
+                );
+                let can_save = self.sync_win.stamps.iter().any(Option::is_some);
+                if pill(ui, "sync-batal", batal, "Batal", MENU_HOVER, FG, true) {
+                    cancel = true;
+                }
+                if pill(ui, "sync-simpan", simpan, "Simpan lirik", MINT, ON_MINT, can_save) {
+                    save = true;
+                }
+                let undo = egui::Rect::from_min_size(
+                    egui::pos2(simpan.left() - 10.0 - 88.0, foot.center().y - 20.0),
+                    egui::vec2(88.0, 40.0),
+                );
+                if pill(ui, "sync-undo", undo, "Undo", MENU_HOVER, FG, self.sync_win.next > 0) {
+                    self.sync_win.next -= 1;
+                    self.sync_win.stamps[self.sync_win.next] = None;
+                }
+                if ui.input(|i| i.viewport().close_requested()) {
+                    cancel = true;
+                }
+            },
+        );
+
+        if save {
+            self.save_sync();
+        } else if cancel {
+            self.sync_win.open = false;
+            self.sync_win.placed = false;
+        }
+        // Posisi berjalan terus: minta repaint supaya angka jam ikut bergerak.
+        ctx.request_repaint_after(Duration::from_millis(80));
+    }
+
+    /// Jendela "Cari Lagu" (viewport kedua, 880x560 pt).
+    fn search_window(&mut self, ctx: &egui::Context) {
+        if !self.search_win.open {
+            return;
+        }
+        let mut close = false;
+        let mut do_search = false;
+        let mut apply = false;
+
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title("Cari Lagu")
+            .with_inner_size([880.0, 560.0])
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_resizable(false);
+        if !self.search_win.placed {
+            // Jendela ini lebih besar dari overlay, jadi taruh di tengah monitor.
+            if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
+                builder = builder.with_position([
+                    ((m.x - 880.0) * 0.5).max(0.0),
+                    ((m.y - 560.0) * 0.5).max(0.0),
+                ]);
+            }
+            self.search_win.placed = true;
+        }
+
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("search-window"),
+            builder,
+            |ui, _class| {
+                ui.ctx().set_visuals(egui::Visuals::dark());
+                let rect = ui.max_rect();
+                let w = rect.width();
+                let painter = ui.painter();
+                painter.rect_filled(rect, 16.0, PANEL_BG);
+                painter.rect_stroke(
+                    rect,
+                    16.0,
+                    egui::Stroke::new(1.0, PANEL_LINE),
+                    egui::StrokeKind::Inside,
+                );
+
+                // --- header 48 ---
+                let head =
+                    egui::Rect::from_min_size(rect.min, egui::vec2(w, 48.0));
+                let drag = ui.interact(
+                    head,
+                    ui.scope_id().with("sw-head"),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag.drag_started() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                painter.text(
+                    head.left_center() + egui::vec2(16.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    "Cari Lagu",
+                    FontId::new(13.0, egui::FontFamily::Name(SEMI.into())),
+                    FG,
+                );
+                let close_rect = egui::Rect::from_min_size(
+                    egui::pos2(head.right() - 48.0, head.top() + 4.0),
+                    egui::vec2(40.0, 40.0),
+                );
+                let cresp = ui.interact(
+                    close_rect,
+                    ui.scope_id().with("sw-close"),
+                    egui::Sense::click(),
+                );
+                if cresp.hovered() {
+                    ui.painter().rect_filled(close_rect, 8.0, MENU_HOVER);
+                }
+                paint_icon(ui.painter(), close_rect, Icon::Close, NEXT_FG);
+                if cresp.clicked() {
+                    close = true;
+                }
+                painter.hline(
+                    head.x_range(),
+                    head.bottom() - 0.5,
+                    egui::Stroke::new(1.0, PANEL_LINE),
+                );
+
+                // --- baris pencarian 64 ---
+                let srow =
+                    egui::Rect::from_min_size(egui::pos2(rect.left(), head.bottom()), egui::vec2(w, 64.0));
+                let inner = srow.shrink2(egui::vec2(16.0, 12.0));
+                let btn_w = 84.0;
+                let input = egui::Rect::from_min_max(
+                    inner.min,
+                    egui::pos2(inner.right() - btn_w - 10.0, inner.bottom()),
+                );
+                ui.painter().rect_filled(input, 10.0, INPUT_BG);
+                ui.painter().rect_stroke(
+                    input,
+                    10.0,
+                    egui::Stroke::new(1.0, INPUT_LINE),
+                    egui::StrokeKind::Inside,
+                );
+                paint_icon(
+                    ui.painter(),
+                    egui::Rect::from_center_size(
+                        egui::pos2(input.left() + 22.0, input.center().y),
+                        egui::vec2(18.0, 18.0),
+                    ),
+                    Icon::Search,
+                    DIM,
+                );
+                let text_rect = egui::Rect::from_min_max(
+                    egui::pos2(input.left() + 36.0, input.top() + 4.0),
+                    egui::pos2(input.right() - 10.0, input.bottom() - 4.0),
+                );
+                let edit = ui.put(
+                    text_rect,
+                    egui::TextEdit::singleline(&mut self.search_win.query)
+                        .frame(egui::Frame::NONE)
+                        .font(FontId::proportional(14.0))
+                        .text_color(FG)
+                        .hint_text(
+                            egui::RichText::new("Judul atau artis")
+                                .size(14.0)
+                                .color(DIM),
+                        )
+                        .align(Align2::LEFT_CENTER)
+                        .margin(egui::Margin::ZERO),
+                );
+                if self.search_win.focus {
+                    self.search_win.focus = false;
+                    edit.request_focus();
+                }
+                // Saat kotak teks tidak fokus, panah/Enter mengendalikan daftar.
+                let typing = edit.has_focus();
+                // Enter menyerahkan fokus TextEdit, jadi `has_focus()` sudah
+                // false di frame yang sama. Pakai `lost_focus()`.
+                if (edit.has_focus() || edit.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                {
+                    do_search = true;
+                }
+                let btn_rect = egui::Rect::from_min_max(
+                    egui::pos2(input.right() + 10.0, inner.top()),
+                    inner.max,
+                );
+                if pill(ui, "sw-cari", btn_rect, "Cari", MINT, ON_MINT, true) {
+                    do_search = true;
+                }
+
+                // --- chip filter 44 ---
+                let crow = egui::Rect::from_min_size(
+                    egui::pos2(rect.left(), srow.bottom()),
+                    egui::vec2(w, 44.0),
+                );
+                let mut cx = crow.left() + 16.0;
+                for (label, filter) in [
+                    ("Semua", LyricFilter::All),
+                    ("Tersinkron", LyricFilter::Synced),
+                    ("Teks biasa", LyricFilter::Plain),
+                ] {
+                    let cw = text_w(ui, label, 12.5, false) + 28.0;
+                    let cr = egui::Rect::from_min_size(
+                        egui::pos2(cx, crow.center().y - 16.0),
+                        egui::vec2(cw, 32.0),
+                    );
+                    if chip(ui, cr, label, self.search_win.filter == filter) {
+                        self.search_win.filter = filter;
+                    }
+                    cx += cw + 8.0;
+                }
+                let count = self.search_win.results.len();
+                let status = if self.search_win.busy {
+                    "Mencari…".to_string()
+                } else if self.search_win.failed {
+                    "Gagal menghubungi LRCLIB".to_string()
+                } else {
+                    format!("{count} hasil · LRCLIB + AMLL")
+                };
+                ui.painter().text(
+                    egui::pos2(crow.right() - 16.0, crow.center().y),
+                    Align2::RIGHT_CENTER,
+                    status,
+                    FontId::proportional(12.0),
+                    DIM,
+                );
+
+                // --- daftar hasil + pratinjau ---
+                let foot = egui::Rect::from_min_size(
+                    egui::pos2(rect.left(), rect.bottom() - 64.0),
+                    egui::vec2(w, 64.0),
+                );
+                let mid = egui::Rect::from_min_max(
+                    egui::pos2(rect.left(), crow.bottom()),
+                    egui::pos2(rect.right(), foot.top()),
+                );
+                let diver_x = mid.left() + 460.0;
+                ui.painter().vline(
+                    diver_x,
+                    mid.y_range(),
+                    egui::Stroke::new(1.0, PANEL_LINE),
+                );
+
+                let visible: Vec<usize> = self
+                    .search_win
+                    .results
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| match self.search_win.filter {
+                        LyricFilter::All => true,
+                        LyricFilter::Synced => r.usable(),
+                        LyricFilter::Plain => r.plain().is_some(),
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+
+                // Pilihan harus selalu terlihat pada filter aktif.
+                if let Some(sel) = self.search_win.selected {
+                    if !visible.contains(&sel) {
+                        self.search_win.selected = visible.first().copied();
+                    }
+                }
+
+                // Navigasi keyboard daftar hasil saat kotak teks tidak fokus.
+                let mut scroll_to = None;
+                if !typing && !visible.is_empty() {
+                    let down = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
+                    let up = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
+                    if down || up {
+                        let cur = self
+                            .search_win
+                            .selected
+                            .and_then(|s| visible.iter().position(|&v| v == s));
+                        let next = match (cur, down) {
+                            (Some(p), true) => (p + 1) % visible.len(),
+                            (Some(p), false) => (p + visible.len() - 1) % visible.len(),
+                            (None, _) => 0,
+                        };
+                        self.search_win.selected = Some(visible[next]);
+                        // Daftar ikut menggulir supaya pilihan tetap terlihat.
+                        scroll_to = Some(visible[next]);
+                    }
+                    let can_apply = self
+                        .search_win
+                        .selected
+                        .and_then(|i| self.search_win.results.get(i))
+                        .is_some_and(|r| r.usable() || r.plain().is_some());
+                    if !do_search && can_apply && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        apply = true;
+                    }
+                }
+
+                let list = egui::Rect::from_min_max(
+                    egui::pos2(mid.left() + 16.0, mid.top() + 2.0),
+                    egui::pos2(diver_x - 8.0, mid.bottom()),
+                );
+                let mut picked = None;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
+                    if visible.is_empty() {
+                        let msg = if self.search_win.busy {
+                            "Mencari di LRCLIB…"
+                        } else if self.search_win.failed {
+                            "Tidak bisa menghubungi LRCLIB. Coba lagi."
+                        } else if self.search_win.results.is_empty() {
+                            "Ketik judul atau artis lalu tekan Cari."
+                        } else {
+                            "Tidak ada hasil untuk filter ini."
+                        };
+                        ui.add_space(24.0);
+                        ui.label(egui::RichText::new(msg).size(13.0).color(DIM));
+                        return;
+                    }
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for &i in &visible {
+                            let selected = self.search_win.selected == Some(i);
+                            let resp = search_row(ui, &self.search_win.results[i], selected);
+                            if scroll_to == Some(i) {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if resp.clicked() {
+                                picked = Some(i);
+                            }
+                        }
+                    });
+                });
+                if let Some(i) = picked {
+
+                    self.search_win.selected = Some(i);
+                }
+
+                // pratinjau lirik
+                let prev = egui::Rect::from_min_max(
+                    egui::pos2(diver_x + 20.0, mid.top() + 4.0),
+                    egui::pos2(mid.right() - 20.0, mid.bottom()),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(prev), |ui| {
+                    ui.label(egui::RichText::new("Pratinjau lirik").size(12.0).color(DIM));
+                    ui.add_space(8.0);
+                    let lines = self
+                        .search_win
+                        .selected
+                        .and_then(|i| self.search_win.results.get(i))
+                        .map(|r| r.preview())
+                        .unwrap_or_default();
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("sw-preview")
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 7.0);
+                            if lines.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("Pilih hasil untuk melihat liriknya.")
+                                        .size(13.0)
+                                        .color(DIM),
+                                );
+                                return;
+                            }
+                            for (t, text) in lines {
+                                ui.horizontal(|ui| {
+                                    let (tr, _) = ui.allocate_exact_size(
+                                        egui::vec2(64.0, 18.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().text(
+                                        tr.left_center(),
+                                        Align2::LEFT_CENTER,
+                                        t,
+                                        FontId::proportional(13.0),
+                                        DIM,
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(text).size(13.0).color(FG),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            }
+                        });
+                });
+
+                // --- footer 64 ---
+                ui.painter().hline(
+                    foot.x_range(),
+                    foot.top() + 0.5,
+                    egui::Stroke::new(1.0, PANEL_LINE),
+                );
+                let detected = self
+                    .current
+                    .as_ref()
+                    .map(|k| format!("Terdeteksi dari SMTC: {} — {}", k.title, k.artist))
+                    .unwrap_or_else(|| "Belum ada lagu terdeteksi".to_string());
+                let sel = self
+                    .search_win
+                    .selected
+                    .and_then(|i| self.search_win.results.get(i));
+                let plain_only = sel.is_some_and(|r| {
+                    r.synced().is_none() && r.amll_id.is_none() && r.plain().is_some()
+                });
+                let can_apply = sel.is_some_and(|r| {
+                    r.synced().is_some() || r.amll_id.is_some() || r.plain().is_some()
+                });
+                let batal = egui::Rect::from_min_size(
+                    egui::pos2(foot.right() - 16.0 - 150.0 - 8.0 - 88.0, foot.center().y - 20.0),
+                    egui::vec2(88.0, 40.0),
+                );
+                let pakai = egui::Rect::from_min_size(
+                    egui::pos2(foot.right() - 16.0 - 150.0, foot.center().y - 20.0),
+                    egui::vec2(150.0, 40.0),
+                );
+                let left_w = (batal.left() - foot.left() - 32.0).max(60.0);
+                ui.painter().text(
+                    egui::pos2(foot.left() + 16.0, foot.center().y),
+                    Align2::LEFT_CENTER,
+                    clip_text(ui, &detected, 12.0, false, left_w),
+                    FontId::proportional(12.0),
+                    DIM,
+                );
+                if pill(ui, "sw-batal", batal, "Batal", MENU_HOVER, FG, true) {
+                    close = true;
+                }
+                let apply_label = if plain_only {
+                    "Sinkronkan"
+                } else {
+                    "Pakai lirik ini"
+                };
+                if pill(ui, "sw-pakai", pakai, apply_label, MINT, ON_MINT, can_apply) {
+                    apply = true;
+                }
+
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+                if ui.input(|i| i.viewport().close_requested()) {
+                    close = true;
+                }
+            },
+        );
+
+        if do_search {
+            self.start_search();
+        }
+        if apply {
+            self.apply_search_pick(ctx);
+        }
+        if close {
+            self.search_win.open = false;
+            self.search_win.placed = false;
+        }
+    }
+
+    /// Tombol 34x34 ala mockup: ikon digambar manual karena font yang dimuat
+    /// tidak punya glyph panah/titik yang bisa diandalkan.
+    fn chrome_button(
+        ui: &mut egui::Ui,
+        icon: Icon,
+        bg: Option<Color32>,
+        fg: Color32,
+        tip: &str,
+    ) -> (bool, egui::Rect) {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::click());
+        let fill = bg.or(resp.hovered().then_some(MENU_HOVER));
+        if let Some(fill) = fill {
+            ui.painter().rect_filled(rect, 8.0, fill);
+        }
+        paint_icon(ui.painter(), rect, icon, fg);
+        (resp.on_hover_text(tip).clicked(), rect)
+    }
+
+    /// Geser window sendiri, bukan lewat `ViewportCommand::StartDrag`: move loop
+    /// bawaan Windows menahan window di y=0, padahal overlay harus bisa naik
+    /// melewati tepi atas layar.
+    fn drag_window(&mut self, ctx: &egui::Context, resp: &egui::Response) {
+        if !ctx.input(|i| i.pointer.primary_down())
+            || ctx.input(|i| i.viewport().maximized.unwrap_or(false))
+        {
+            self.drag_anchor = None;
+            return;
+        }
+        if resp.drag_started() {
+            self.drag_anchor = hit::cursor_pos().zip(ctx.input(|i| i.viewport().outer_rect)).map(
+                |((cx, cy), rect)| {
+                    let ppp = ctx.pixels_per_point();
+                    egui::vec2(cx / ppp - rect.min.x, cy / ppp - rect.min.y)
+                },
+            );
+        }
+        if resp.dragged() {
+            if let (Some(anchor), Some((cx, cy))) = (self.drag_anchor, hit::cursor_pos()) {
+                let ppp = ctx.pixels_per_point();
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                    cx / ppp - anchor.x,
+                    cy / ppp - anchor.y,
+                )));
+            }
+        }
+        if resp.drag_stopped() {
+            self.drag_anchor = None;
+        }
+    }
+
+    fn header_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: egui::Rect) {
+        // Mockup rev2: satu baris 56 px — ikon, judul · artis, status, lalu
+        // pin / cari / menu / sembunyikan ke kanan. Tanpa transport, tanpa
+        // tutup (keluar ada di menu floating).
+        let painter = ui.painter().clone();
+        let border = egui::Color32::from_rgb(0x26, 0x29, 0x33);
+        // Header transparan mengikuti latar panel utama; hanya garis bawah.
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(rect.left(), rect.bottom() - 1.0),
+                egui::pos2(rect.right(), rect.bottom()),
+            ),
+            0.0,
+            border,
+        );
+
+        let left = rect.left() + 16.0;
+        let right = rect.right() - 8.0;
+        let cy = rect.center().y;
+        let icon_sz = 18.0;
+
+        // Ikon not musik (mint).
+        let icon_r = egui::Rect::from_center_size(
+            egui::pos2(left + icon_sz * 0.5, cy),
+            egui::vec2(icon_sz, icon_sz),
+        );
+        paint_icon(&painter, icon_r, Icon::MusicNote, MINT);
+
+        // Tombol kanan: pin, cari, menu, minimize, maximize, close (36 x 36,
+        // radius 10, gap 4), diposisi dari kanan ke kiri.
+        let btn_sz = 36.0;
+        let btn_block = 6.0 * btn_sz + 5.0 * 4.0;
+        let btn_start = right - btn_block;
+        let mut bx = btn_start;
+        let pinned = self.cfg.topmost;
+
+        let pin_rect =
+            egui::Rect::from_min_size(egui::pos2(bx, cy - btn_sz * 0.5), egui::vec2(btn_sz, btn_sz));
+        let pin_resp = ui.interact(
+            pin_rect,
+            ui.scope_id().with("header-pin"),
+            egui::Sense::click(),
+        );
+        let pin_bg = if pinned {
+            MINT_14
+        } else if pin_resp.hovered() {
+            MENU_HOVER
+        } else {
+            Color32::TRANSPARENT
+        };
+        if pin_bg != Color32::TRANSPARENT {
+            painter.rect_filled(pin_rect, 10.0, pin_bg);
+        }
+        paint_icon(
+            &painter,
+            egui::Rect::from_center_size(pin_rect.center(), egui::vec2(18.0, 18.0)),
+            Icon::Pin,
+            if pinned { MINT } else { NEXT_FG },
+        );
+        if pin_resp.on_hover_text("Selalu di atas").clicked() {
+            self.set_topmost(!pinned);
+        }
+        bx += btn_sz + 4.0;
+
+        let search_rect =
+            egui::Rect::from_min_size(egui::pos2(bx, cy - btn_sz * 0.5), egui::vec2(btn_sz, btn_sz));
+        let search_resp = ui.interact(
+            search_rect,
+            ui.scope_id().with("header-search"),
+            egui::Sense::click(),
+        );
+        if search_resp.hovered() {
+            painter.rect_filled(search_rect, 10.0, MENU_HOVER);
+        }
+        paint_icon(
+            &painter,
+            egui::Rect::from_center_size(search_rect.center(), egui::vec2(18.0, 18.0)),
+            Icon::Search,
+            NEXT_FG,
+        );
+        if search_resp.on_hover_text("Cari lagu (Ctrl+F)").clicked() {
+            self.open_search();
+        }
+        bx += btn_sz + 4.0;
+
+        let menu_rect_local =
+            egui::Rect::from_min_size(egui::pos2(bx, cy - btn_sz * 0.5), egui::vec2(btn_sz, btn_sz));
+        let menu_resp = ui.interact(
+            menu_rect_local,
+            ui.scope_id().with("header-menu"),
+            egui::Sense::click(),
+        );
+        let menu_active = self.menu.is_some();
+        if menu_active {
+            painter.rect_filled(menu_rect_local, 10.0, MINT_14);
+        } else if menu_resp.hovered() {
+            painter.rect_filled(menu_rect_local, 10.0, MENU_HOVER);
+        }
+        paint_icon(
+            &painter,
+            egui::Rect::from_center_size(menu_rect_local.center(), egui::vec2(18.0, 18.0)),
+            Icon::Dots,
+            if menu_active { MINT } else { NEXT_FG },
+        );
+        let menu_resp = menu_resp.on_hover_text("Menu");
+        bx += btn_sz + 4.0;
+
+        let min_rect =
+            egui::Rect::from_min_size(egui::pos2(bx, cy - btn_sz * 0.5), egui::vec2(btn_sz, btn_sz));
+        let min_resp = ui.interact(
+            min_rect,
+            ui.scope_id().with("header-min"),
+            egui::Sense::click(),
+        );
+        if min_resp.hovered() {
+            painter.rect_filled(min_rect, 10.0, MENU_HOVER);
+        }
+        paint_icon(
+            &painter,
+            egui::Rect::from_center_size(min_rect.center(), egui::vec2(18.0, 18.0)),
+            Icon::Minimize,
+            NEXT_FG,
+        );
+        if min_resp.on_hover_text("Minimize").clicked() {
+            self.drag_anchor = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        bx += btn_sz + 4.0;
+
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let max_rect =
+            egui::Rect::from_min_size(egui::pos2(bx, cy - btn_sz * 0.5), egui::vec2(btn_sz, btn_sz));
+        let max_resp = ui.interact(
+            max_rect,
+            ui.scope_id().with("header-max"),
+            egui::Sense::click(),
+        );
+        if max_resp.hovered() {
+            painter.rect_filled(max_rect, 10.0, MENU_HOVER);
+        }
+        paint_icon(
+            &painter,
+            egui::Rect::from_center_size(max_rect.center(), egui::vec2(18.0, 18.0)),
+            if maximized { Icon::Restore } else { Icon::Maximize },
+            NEXT_FG,
+        );
+        if max_resp
+            .on_hover_text(if maximized { "Restore" } else { "Maximize" })
+            .clicked()
+        {
+            self.drag_anchor = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
+        bx += btn_sz + 4.0;
+
+        let close_rect =
+            egui::Rect::from_min_size(egui::pos2(bx, cy - btn_sz * 0.5), egui::vec2(btn_sz, btn_sz));
+        let close_resp = ui.interact(
+            close_rect,
+            ui.scope_id().with("header-close"),
+            egui::Sense::click(),
+        );
+        if close_resp.hovered() {
+            painter.rect_filled(close_rect, 10.0, Color32::from_rgba_unmultiplied(0xff, 0x55, 0x55, 45));
+        }
+        paint_icon(
+            &painter,
+            egui::Rect::from_center_size(close_rect.center(), egui::vec2(18.0, 18.0)),
+            Icon::Close,
+            if close_resp.hovered() { DANGER } else { NEXT_FG },
+        );
+        if close_resp.on_hover_text("Tutup").clicked() {
+            self.quit = true;
+        }
+
+        // Judul · artis (disusut dengan ellipsis), lalu sumber lirik di kanan.
+        let title_x0 = left + icon_sz + 8.0;
+        let loaded = self.lyrics.load();
+        let status = match &**loaded {
+            Lookup::Found(l) => {
+                let word = l.lines.iter().any(|ln| !ln.words.is_empty());
+                let kind = if word { "Karaoke" } else { "Tersinkron" };
+                if l.source.is_empty() {
+                    kind.to_string()
+                } else {
+                    format!("{kind} · {}", l.source)
+                }
+            }
+            Lookup::Loading => "Mencari lirik…".to_string(),
+            _ => "Tanpa lirik".to_string(),
+        };
+        let status_font = FontId::proportional(11.5);
+        let status_w = painter
+            .layout_no_wrap(status.clone(), status_font.clone(), DIM)
+            .size()
+            .x;
+        let status_x = (btn_start - 8.0 - status_w).max(title_x0 + 40.0);
+        let title_max_w = (status_x - 8.0 - title_x0).max(40.0);
+        let (clean_t, artist) = parse_track(&self.snap.title, &self.snap.artist);
+        let title_plain = if clean_t.is_empty() {
+            "menunggu media".to_string()
+        } else {
+            clean_t
+        };
+        let artist_part = if artist.is_empty() {
+            String::new()
+        } else {
+            format!(" · {artist}")
+        };
+        let artist_w = text_w(ui, &artist_part, 13.0, false);
+        let title_avail = (title_max_w - artist_w).max(40.0);
+        let shown_title = clip_text(ui, &title_plain, 13.0, true, title_avail);
+        let title_font = FontId::new(13.0, egui::FontFamily::Name(SEMI.into()));
+        let title_w = text_w(ui, &shown_title, 13.0, true);
+        let title_rect = egui::Rect::from_min_size(
+            egui::pos2(title_x0, cy - 18.0),
+            egui::vec2(title_w + artist_w, 36.0),
+        );
+        let title_resp = ui.allocate_exact_size(
+            egui::vec2(title_w + artist_w, 36.0),
+            egui::Sense::click_and_drag(),
+        );
+        self.drag_window(ctx, &title_resp.1);
+        let at = egui::pos2(title_x0, cy);
+        painter.text(at, Align2::LEFT_CENTER, &shown_title, title_font.clone(), FG);
+        if !artist.is_empty() {
+            painter.text(
+                at + egui::vec2(title_w, 0.0),
+                Align2::LEFT_CENTER,
+                &artist_part,
+                FontId::proportional(13.0),
+                DIM,
+            );
+        }
+        painter.text(
+            egui::pos2(status_x, cy),
+            Align2::LEFT_CENTER,
+            status,
+            status_font,
+            DIM,
+        );
+
+        if menu_resp.clicked() {
+            if self.menu.is_some() {
+                self.menu = None;
+                self.menu_closed_at = Some(Instant::now());
+            } else if matches!(
+                self.menu_closed_at,
+                Some(t) if t.elapsed() < Duration::from_millis(250)
+            ) {
+                // Klik ini adalah bagian dari aksi tutup (loss-of-focus menutup
+                // dulu di frame sebelumnya), bukan ingin membuka lagi.
+                self.menu_closed_at = None;
+            } else {
+                self.menu_closed_at = None;
+                let origin = ctx
+                    .input(|i| i.viewport().outer_rect)
+                    .map_or(egui::Pos2::ZERO, |r| r.min);
+                // Menu di-anchor ke posisi kursor (sebelah kanannya), bukan di
+                // bawah tombol; kalau mepet tepi kanan layar, dibalik ke kiri
+                // oleh `context_menu`.
+                let p = ctx
+                    .input(|i| i.pointer.interact_pos())
+                    .map(|p| origin + p.to_vec2());
+                self.menu = Some(p.unwrap_or(origin));
+                self.menu_sub = None;
+                self.menu_frames = 0;
+            }
+        }
+    }
+
+    fn footer_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: egui::Rect) {
+        // Mockup rev2: garis atas, bar progres + waktu, lalu baris kedua
+        // dengan mode/toggle di kiri dan offset di kanan.
+        let painter = ui.painter().clone();
+        let border = egui::Color32::from_rgb(0x26, 0x29, 0x33);
+        // Footer transparan mengikuti latar panel utama; hanya garis atas.
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(rect.left(), rect.top()),
+                egui::pos2(rect.right(), rect.top() + 1.0),
+            ),
+            0.0,
+            border,
+        );
+        let pad_x = 16.0;
+        let row1_y = rect.top() + 14.0;
+
+        // Baris pertama: waktu | progres | waktu (satu baris).
+        let small = FontId::proportional(12.0);
+        let pos = self.position();
+        let elapsed = App::mmss(pos);
+        let total = self.snap.duration.map(App::mmss).unwrap_or_else(|| "--:--".into());
+        painter.text(
+            egui::pos2(rect.left() + pad_x, row1_y),
+            Align2::LEFT_CENTER,
+            elapsed,
+            small.clone(),
+            DIM,
+        );
+        painter.text(
+            egui::pos2(rect.right() - pad_x, row1_y),
+            Align2::RIGHT_CENTER,
+            total,
+            small,
+            DIM,
+        );
+        let track = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + pad_x + 40.0, row1_y - 2.0),
+            egui::vec2(rect.width() - 2.0 * pad_x - 80.0, 4.0),
+        );
+        painter.rect_filled(track, 2.0, PANEL_LINE);
+        let frac = match self.snap.duration {
+            Some(d) if d.as_secs_f32() > 0.5 => (pos.as_secs_f32() / d.as_secs_f32()).min(1.0),
+            _ => 0.0,
+        };
+        painter.rect_filled(
+            egui::Rect::from_min_size(track.min, egui::vec2(track.width() * frac, 4.0)),
+            2.0,
+            MINT,
+        );
+
+        // Baris kedua: mode/toggle di kiri, offset di kanan.
+        let row2_y = row1_y + 18.0;
+        let icons = self.cfg.clear_mode;
+        let cx = rect.left() + pad_x;
+        let mut x = cx;
+
+        // Segmented Biasa / Karaoke.
+        let labels = ["Biasa", "Karaoke"];
+        let widths: Vec<f32> = if icons {
+            vec![38.0; 2]
+        } else {
+            labels
+                .iter()
+                .map(|l| text_w(ui, l, 12.5, true) + 28.0)
+                .collect()
+        };
+        let seg_h = 34.0;
+        let btn_h = 28.0;
+        let seg_total = widths.iter().sum::<f32>() + 2.0 + 6.0;
+        let seg = egui::Rect::from_min_size(
+            egui::pos2(x, row2_y + (36.0 - seg_h) * 0.5),
+            egui::vec2(seg_total, seg_h),
+        );
+        painter.rect_filled(seg, 10.0, INPUT_BG);
+        painter.rect_stroke(
+            seg,
+            10.0,
+            egui::Stroke::new(1.0, PANEL_LINE),
+            egui::StrokeKind::Inside,
+        );
+        let mut bx = seg.left() + 3.0;
+        for (i, label) in labels.iter().enumerate() {
+            let active = self.cfg.karaoke == (i == 1);
+            let r = egui::Rect::from_min_size(
+                egui::pos2(bx, seg.top() + 3.0),
+                egui::vec2(widths[i], btn_h),
+            );
+            let resp = ui.interact(
+                r,
+                ui.scope_id().with(("mode-seg", i)),
+                egui::Sense::click(),
+            );
+            if active {
+                painter.rect_filled(r, 7.0, PANEL_BG);
+                painter.rect_filled(r, 7.0, MINT_14);
+            } else if resp.hovered() {
+                painter.rect_filled(r, 7.0, MENU_HOVER);
+            }
+            let fg = if active { MINT } else { NEXT_FG };
+            if icons {
+                paint_icon(
+                    &painter,
+                    egui::Rect::from_center_size(r.center(), egui::vec2(17.0, 17.0)),
+                    if i == 0 {
+                        Icon::Lines
+                    } else {
+                        Icon::Karaoke
+                    },
+                    fg,
+                );
+            } else {
+                painter.text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    if active {
+                        FontId::new(12.5, egui::FontFamily::Name(BOLD.into()))
+                    } else {
+                        FontId::new(12.5, egui::FontFamily::Name(SEMI.into()))
+                    },
+                    fg,
+                );
+            }
+            if resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if i == 0 {
+                    "Mode biasa: beberapa baris lirik"
+                } else {
+                    "Mode karaoke: satu baris aktif di tengah"
+                })
+                .clicked()
+            {
+                self.cfg.karaoke = i == 1;
+                self.cfg.save();
+            }
+            bx += widths[i] + 2.0;
+        }
+        x = bx + 8.0;
+
+        // Toggle Romanisasi.
+        let ro_label = "Romanisasi";
+        let ro_w = 12.0 + 16.0 + 6.0 + text_w(ui, ro_label, 12.5, true) + 12.0;
+        let ro = egui::Rect::from_min_size(egui::pos2(x, row2_y), egui::vec2(ro_w, 36.0));
+        if toggle_chip(
+            ui,
+            ro,
+            "mode-romaji",
+            ro_label,
+            if icons { None } else { Some(Icon::Romaji) },
+            self.cfg.romanize,
+            "Romanisasi: lirik Jepang/Korea/Tionghoa ditulis dengan huruf Latin",
+        ) {
+            self.set_romanize(ctx, !self.cfg.romanize);
+        }
+        x += ro_w + 8.0;
+
+        // Toggle Klik tembus.
+        let ct_label = "Klik tembus";
+        let ct_w = 12.0 + 16.0 + 6.0 + text_w(ui, ct_label, 12.5, true) + 12.0;
+        let ct = egui::Rect::from_min_size(egui::pos2(x, row2_y), egui::vec2(ct_w, 36.0));
+        if toggle_chip(
+            ui,
+            ct,
+            "mode-ct",
+            ct_label,
+            if icons { None } else { Some(Icon::Cursor) },
+            self.cfg.click_through,
+            "Klik tembus: klik di body lirik diteruskan ke aplikasi di bawahnya",
+        ) {
+            self.cfg.click_through = !self.cfg.click_through;
+            hit::set_passthrough(self.cfg.click_through);
+            self.cfg.save();
+        }
+        x += ct_w + 8.0;
+
+        // Toggle "Per kata": aktifkan/matikan sorotan karaoke per kata.
+        let pk_label = "Per kata";
+        let pk_w = 12.0 + 16.0 + 6.0 + text_w(ui, pk_label, 12.5, true) + 12.0;
+        let pk = egui::Rect::from_min_size(egui::pos2(x, row2_y), egui::vec2(pk_w, 36.0));
+        if toggle_chip(
+            ui,
+            pk,
+            "mode-pk",
+            pk_label,
+            if icons { None } else { Some(Icon::PerWord) },
+            self.cfg.word_karaoke,
+            "Sorotan karaoke per kata (hanya aktif bila lirik mendukung)",
+        ) {
+            if self.cfg.word_karaoke {
+                self.cfg.word_karaoke = false;
+                self.cfg.save();
+            } else {
+                let supported = matches!(
+                    &**self.lyrics.load(),
+                    Lookup::Found(l) if l.lines.iter().any(|ln| !ln.words.is_empty())
+                );
+                if supported {
+                    self.cfg.word_karaoke = true;
+                    self.cfg.save();
+                } else {
+                    self.cfg.word_karaoke = false;
+                    self.toast = Some((
+                        "Lirik tidak mendukung karaoke per kata".into(),
+                        Instant::now(),
+                        3.5,
+                    ));
+                }
+            }
+        }
+
+        // Baris kontrol: sejajarkan transport + offset di baris yang sama
+        // dengan grup mode/toggle di kiri (dulu baris terpisah → tidak lurus).
+        // Tombol transport menyusut adaptif supaya muat menempel kiri offset.
+        let offset_label = format!("Offset {:.1} dtk", self.cfg.offset_ms as f32 / 1000.0);
+        let label_w = text_w(ui, &offset_label, 12.0, false);
+        let ob_w = 52.0;
+        let ob_h = 36.0;
+        let right_total = 2.0 * ob_w + 2.0 * 6.0 + label_w;
+        let right_x = (rect.right() - pad_x - right_total).max(cx);
+
+        let left_right = x + pk_w;
+        let play_icon = if self.snap.playing {
+            Icon::Pause
+        } else {
+            Icon::Play
+        };
+        let play_tip = if self.snap.playing {
+            "Jeda"
+        } else {
+            "Putar"
+        };
+        let cmds = [
+            ("prev", Icon::Prev, Command::Prev, "Lagu sebelumnya"),
+            ("rewind", Icon::Rewind, Command::Back10, "Mundur"),
+            ("toggle", play_icon, Command::Toggle, play_tip),
+            ("forward", Icon::Forward, Command::Forward10, "Maju"),
+            ("next", Icon::Next, Command::Next, "Lagu berikutnya"),
+        ];
+        let tb_gap = 4.0;
+        let tb_avail = (right_x - 10.0 - left_right).max(0.0);
+        let tb_w = ((tb_avail - 4.0 * tb_gap) / 5.0).clamp(18.0, 34.0);
+        let mut tx = left_right + 8.0;
+        for (id, icon, cmd, tip) in cmds {
+            let r = egui::Rect::from_min_size(egui::pos2(tx, row2_y), egui::vec2(tb_w, ob_h));
+            if transport_btn(ui, r, id, icon, tip) {
+                let _ = self.cmd_tx.send(cmd);
+            }
+            tx += tb_w + tb_gap;
+        }
+
+        let minus = egui::Rect::from_min_size(egui::pos2(right_x, row2_y), egui::vec2(ob_w, ob_h));
+        let label_center = egui::pos2(
+            right_x + ob_w + 6.0 + label_w * 0.5,
+            row2_y + ob_h * 0.5,
+        );
+        let plus = egui::Rect::from_min_size(
+            egui::pos2(right_x + ob_w + 6.0 + label_w + 6.0, row2_y),
+            egui::vec2(ob_w, ob_h),
+        );
+        if offset_btn(ui, minus, "−0,5", "Geser lirik 0,5 detik lebih awal") {
+            self.bump_offset(-500);
+        }
+        painter.text(
+            label_center,
+            Align2::CENTER_CENTER,
+            &offset_label,
+            FontId::new(12.0, egui::FontFamily::Name(SEMI.into())),
+            DIM,
+        );
+        if offset_btn(ui, plus, "+0,5", "Geser lirik 0,5 detik lebih telat") {
+            self.bump_offset(500);
+        }
+    }
+
+    fn mmss(d: Duration) -> String {
+        let s = d.as_secs();
+        format!("{:02}:{:02}", s / 60, s % 60)
+    }
+
+    fn chrome_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: egui::Rect) {
+        let header = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), HEADER_H));
+        let footer = egui::Rect::from_min_size(
+            egui::pos2(rect.left(), rect.bottom() - FOOTER_H),
+            egui::vec2(rect.width(), FOOTER_H),
+        );
+        self.header_ui(ui, ctx, header);
+        self.footer_ui(ui, ctx, footer);
+    }
+
+    fn toggle_clear(&mut self) {
+        self.cfg.clear_mode = !self.cfg.clear_mode;
+        self.cfg.save();
+    }
+
+    fn draw_text(
+        &self,
+        ui: &egui::Ui,
+        center: egui::Pos2,
+        size: f32,
+        text: &str,
+        color: Color32,
+        bold: bool,
+    ) {
+        self.draw_text_anchor(ui, center, Align2::CENTER_CENTER, size, text, color, bold);
+    }
+
+    fn draw_text_anchor(
+        &self,
+        ui: &egui::Ui,
+        pos: egui::Pos2,
+        anchor: Align2,
+        size: f32,
+        text: &str,
+        color: Color32,
+        bold: bool,
+    ) {
+        self.draw_text_clipped(ui, pos, anchor, size, text, color, bold, ui.clip_rect(), true);
+    }
+
+    /// Teks dengan bayangan tebal, dipotong ke `clip` (untuk wipe karaoke).
+    /// `shadow = false` dipakai untuk lapisan aksen karaoke: bayangannya sudah
+    /// digambar oleh baris penuh, dan mengulanginya di dalam clip membuat glow
+    /// terpotong lurus di tepi wipe.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_clipped(
+        &self,
+        ui: &egui::Ui,
+        pos: egui::Pos2,
+        anchor: Align2,
+        size: f32,
+        text: &str,
+        color: Color32,
+        bold: bool,
+        clip: egui::Rect,
+        shadow: bool,
+    ) {
+        let painter = ui.painter().with_clip_rect(clip);
+        let font = if bold {
+            FontId::new(size, egui::FontFamily::Name(BOLD.into()))
+        } else {
+            FontId::new(size, egui::FontFamily::Name(SEMI.into()))
+        };
+        // Bayangan/outline: salinan gelap dalam cincin, makin jauh makin pudar.
+        // Jumlah sampel mengikuti keliling cincin supaya tidak bergerigi di
+        // radius luar (8 sampel dulu meninggalkan celah saat radius > ~4 px).
+        if shadow {
+            let base = (size * 0.05).max(1.6);
+            for (radius, alpha) in [(base, 0.32_f32), (base * 1.8, 0.18), (base * 2.6, 0.09)] {
+                let tint =
+                    Color32::from_rgba_unmultiplied(0, 0, 0, (color.a() as f32 * alpha) as u8);
+                let steps = ((std::f32::consts::TAU * radius / 1.5).ceil() as usize).max(8);
+                for k in 0..steps {
+                    let a = std::f32::consts::TAU * k as f32 / steps as f32;
+                    painter.text(
+                        pos + egui::vec2(a.cos(), a.sin()) * radius,
+                        anchor,
+                        text,
+                        font.clone(),
+                        tint,
+                    );
+                }
+            }
+        }
+        painter.text(pos, anchor, text, font, color);
+    }
+
+    /// Karaoke kata-per-kata: baris penuh digambar redup (kata belum dinyanyi),
+    /// lalu awalan yang sudah lewat `pos` digambar warna aksen di atasnya,
+    /// rata kiri sejajar glyph baris penuh. Hanya untuk baris aktif TTML/KPOE.
+    fn draw_word_karaoke(
+        &self,
+        ui: &egui::Ui,
+        center: egui::Pos2,
+        size: f32,
+        words: &[Word],
+        pos: Duration,
+        accent: Color32,
+        max_w: f32,
+    ) {
+        let unsung = Color32::from_rgba_unmultiplied(
+            accent.r(),
+            accent.g(),
+            accent.b(),
+            (accent.a() as f32 * 0.42) as u8,
+        );
+        let groups = wrap_word_groups(ui.ctx(), words, size, max_w);
+        let line_h = size * 1.32;
+        let total_h = line_h * groups.len() as f32;
+        let font = FontId::new(size, egui::FontFamily::Name(BOLD.into()));
+        let mut y = center.y - total_h * 0.5;
+        for group in &groups {
+            let line_center = egui::pos2(center.x, y + line_h * 0.5);
+            let full_text: String = group.iter().map(|w| w.text.as_str()).collect();
+            let a = accent.a() as f32 / 255.0 * 0.85;
+            self.draw_backdrop(ui, line_center, size, &full_text, true, a);
+            self.draw_text(ui, line_center, size, &full_text, unsung, true);
+            let full_w = measure_w(ui.ctx(), &full_text, font.clone());
+
+            // Kata yang sudah selesai = lebar penuh; kata yang sedang berjalan
+            // diisi bertahap sesuai progres waktunya (wipe halus).
+            let k = group.iter().filter(|w| w.at <= pos).count();
+            let base: String = group[..k].iter().map(|w| w.text.as_str()).collect();
+            let mut sung_w = measure_w(ui.ctx(), &base, font.clone());
+            let mut drawn = base.clone();
+            if let Some(next) = group.get(k) {
+                let start = if k > 0 { group[k - 1].at } else { next.at };
+                let span = next.at.saturating_sub(start).as_secs_f32().max(0.05);
+                let f = (pos.saturating_sub(start).as_secs_f32() / span).clamp(0.0, 1.0);
+                let with_word = format!("{base}{}", next.text);
+                let word_w = measure_w(ui.ctx(), &with_word, font.clone()) - sung_w;
+                sung_w += f * word_w.max(0.0);
+                drawn = with_word;
+            }
+            if sung_w > 0.5 {
+                let left = center.x - full_w * 0.5;
+                let clip =
+                    egui::Rect::from_min_size(egui::pos2(left, y), egui::vec2(sung_w, line_h));
+                self.draw_text_clipped(
+                    ui,
+                    egui::pos2(left, line_center.y),
+                    Align2::LEFT_CENTER,
+                    size,
+                    &drawn,
+                    accent,
+                    true,
+                    clip,
+                    false,
+                );
+            }
+            y += line_h;
+        }
+    }
+
+    /// Latar gelap transparan di belakang satu baris teks (tanpa blur; egui
+    /// tidak punya blur). Alpha mengikuti `alpha` panggilan.
+    fn draw_backdrop(
+        &self,
+        ui: &egui::Ui,
+        center: egui::Pos2,
+        size: f32,
+        text: &str,
+        bold: bool,
+        alpha: f32,
+    ) {
+        if !self.cfg.backdrop || text.trim().is_empty() {
+            return;
+        }
+        let font = if bold {
+            FontId::new(size, egui::FontFamily::Name(BOLD.into()))
+        } else {
+            FontId::new(size, egui::FontFamily::Name(SEMI.into()))
+        };
+        let w = measure_w(ui.ctx(), text, font);
+        let h = size * 1.32;
+        let rect = egui::Rect::from_center_size(center, egui::vec2(w + size * 0.6, h));
+        ui.painter().rect_filled(
+            rect,
+            size * 0.24,
+            Color32::from_rgba_unmultiplied(
+                8,
+                10,
+                14,
+                (alpha.clamp(0.0, 1.0) * 190.0) as u8,
+            ),
+        );
+    }
+
+    /// Gambar baris teks yang sudah dibungkus di tengah, tanpa gelembung.
+    fn draw_text_wrapped(
+        &self,
+        ui: &egui::Ui,
+        center: egui::Pos2,
+        size: f32,
+        lines: &[String],
+        color: Color32,
+        bold: bool,
+    ) {
+        let line_h = size * 1.32;
+        let total_h = line_h * lines.len() as f32;
+        let mut y = center.y - total_h * 0.5;
+        let a = color.a() as f32 / 255.0 * 0.85;
+        for line in lines {
+            let line_center = egui::pos2(center.x, y + line_h * 0.5);
+            self.draw_backdrop(ui, line_center, size, line, bold, a);
+            self.draw_text(ui, line_center, size, line, color, bold);
+            y += line_h;
+        }
+    }
+}
+
+/// Bungkus teks jadi maksimal 2 baris agar muat `max_w` tanpa mengecilkan
+/// font. Kalau 2 baris pun belum muat, pemanggil yang mengecilkan ukurannya.
+fn wrap_text_lines(
+    ctx: &egui::Context,
+    text: &str,
+    size: f32,
+    bold: bool,
+    max_w: f32,
+) -> Vec<String> {
+    let font = if bold {
+        FontId::new(size, egui::FontFamily::Name(BOLD.into()))
+    } else {
+        FontId::new(size, egui::FontFamily::Name(SEMI.into()))
+    };
+    let tokens = split_tokens(text);
+    let breaks = wrap_breaks(&tokens, max_w, font, ctx);
+    join_lines(&tokens, &breaks)
+}
+
+impl App {
+    fn lyrics_ui(&mut self, ui: &mut egui::Ui, rect: egui::Rect, chrome: f32, fade: f32) {
         if rect.height() < 10.0 {
             return;
         }
-        let base = self.cfg.color();
-        let op = self.cfg.opacity.clamp(0.1, 1.0);
-        let color = Color32::from_rgba_unmultiplied(
-            base.r(),
-            base.g(),
-            base.b(),
-            (255.0 * op) as u8,
-        );
+        let op = (self.cfg.opacity * fade).clamp(0.0, 1.0);
+        let accent = self.cfg.color();
+        let tint = |c: Color32, f: f32| {
+            Color32::from_rgba_unmultiplied(
+                c.r(),
+                c.g(),
+                c.b(),
+                (255.0 * op * f.clamp(0.0, 1.0)) as u8,
+            )
+        };
 
         let guard = self.lyrics.load();
-        let loaded: Option<&Lyrics> = guard.as_ref().as_ref();
-        let line = loaded.and_then(|l| l.line_at(self.position()));
-
-        let (cur, next) = match line {
-            Some((_, cur, next)) => (Some(cur.to_string()), next.map(str::to_string)),
-            None => (None, None),
+        let panel = PanelState::from_lookup(&guard);
+        let loaded: Option<&Lyrics> = match &**guard {
+            Lookup::Found(l) => Some(l),
+            _ => None,
         };
 
-        let (cur, next) = match cur {
-            Some(c) => (c, next),
-            None => {
-                let fallback = if self.snap.has_track() {
-                    let artist = if self.snap.artist.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" — {}", self.snap.artist)
-                    };
-                    format!("♪ {}{}", self.current.as_ref().map(|k| k.title.clone()).unwrap_or_default(), artist)
-                } else {
-                    "♪ waiting for media…".to_string()
-                };
-                (fallback, None)
+        let pos = self.position();
+        let cur_idx = loaded.and_then(|l| l.index_at(pos));
+        let mut active_words: Option<&[Word]> = None;
+        let mut want: [String; SLOTS] = std::array::from_fn(|_| String::new());
+        let mut want_roman: [Option<String>; SLOTS] = std::array::from_fn(|_| None);
+        match (loaded, cur_idx) {
+            (Some(l), Some(i)) => {
+                active_words = l.lines.get(i).map(|ln| ln.words.as_slice());
+                for (slot, text) in want.iter_mut().enumerate() {
+                    let j = i as isize + slot as isize - CENTER as isize;
+                    if j >= 0 {
+                        if let Some(line) = l.lines.get(j as usize) {
+                            *text = line.text.clone();
+                            want_roman[slot] = line.roman.clone();
+                        }
+                    }
+                }
             }
-        };
-
-        let max_w = (rect.width() - 24.0).max(40.0);
-        let mut size = self.cfg.font_size;
-        while size > 24.0
-            && ui.ctx().fonts_mut(|f| {
-                f.layout_no_wrap(cur.clone(), FontId::proportional(size), color)
-                    .size()
-                    .x
-            }) > max_w
-        {
-            size -= 2.0;
+            _ => {
+                want[CENTER] = if self.snap.has_track() {
+                    let artist = clean_artist(&self.snap.artist)
+                        .map(|a| format!(" — {a}"))
+                        .unwrap_or_default();
+                    format!(
+                        "{}{}",
+                        self.current.as_ref().map(|k| k.title.clone()).unwrap_or_default(),
+                        artist
+                    )
+                } else {
+                    "waiting for media…".to_string()
+                };
+            }
         }
 
-        let two = self.cfg.lines_shown > 1 && next.is_some();
-        let line_h = size * 1.15;
-        let center = rect.center();
-        let first_y = if two { center.y - line_h * 0.5 } else { center.y };
-
-        self.draw_text(ui, egui::pos2(center.x, first_y), size, &cur, color);
-        if two {
-            if let Some(n) = next {
-                let dim = Color32::from_rgba_unmultiplied(
-                    color.r(),
-                    color.g(),
-                    color.b(),
-                    (color.a() as f32 * 0.75) as u8,
-                );
-                self.draw_text(ui, egui::pos2(center.x, first_y + line_h), size, &n, dim);
+        let offset_scrolling = self
+            .last_offset_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        if self.shown != want
+            || self.shown_roman != want_roman
+            || self.disp_romanize != self.cfg.romanize
+        {
+            let disp: [String; SLOTS] = std::array::from_fn(|k| {
+                if self.cfg.romanize {
+                    // Romanisasi resmi provider bila ada; kamus kakasi hanya
+                    // cadangan karena sering salah baca kanji.
+                    match &want_roman[k] {
+                        Some(r) => r.clone(),
+                        None => romaji::line(&want[k]).into_owned(),
+                    }
+                } else {
+                    want[k].clone()
+                }
+            });
+            self.prev_shown = std::mem::replace(&mut self.shown, want);
+            self.prev_shown_roman =
+                std::mem::replace(&mut self.shown_roman, want_roman);
+            self.prev_shown_disp = std::mem::replace(&mut self.shown_disp, disp);
+            self.disp_romanize = self.cfg.romanize;
+            if offset_scrolling {
+                if let (Some(old), Some(new)) = (self.active_idx, cur_idx) {
+                    if old != new {
+                        let step = (new as isize - old as isize).clamp(-4, 4) as f32;
+                        let line_h = self.cfg.font_size * 1.32 + 8.0;
+                        self.scroll_y = (self.scroll_y + step * line_h)
+                            .clamp(-line_h * 4.5, line_h * 4.5);
+                    }
+                }
+                // Saat ubah offset, langsung pindah tanpa fade in/fade out.
+                self.line_t0 = Instant::now() - Duration::from_secs(1);
+            } else {
+                self.line_t0 = Instant::now();
             }
+        }
+        self.active_idx = cur_idx;
+
+        let dt = self.last_scroll_frame.elapsed().as_secs_f32().min(0.1);
+        self.last_scroll_frame = Instant::now();
+        if self.scroll_y.abs() > 0.3 {
+            self.scroll_y *= (-18.0 * dt).exp();
+            ui.ctx().request_repaint();
+        } else {
+            self.scroll_y = 0.0;
+        }
+        let p = (self.line_t0.elapsed().as_secs_f32() / LINE_ANIM).min(1.0);
+        // Smoothstep: pelan di awal & akhir, bukan berhenti mendadak.
+        let e = p * p * (3.0 - 2.0 * p);
+        let animating = p < 1.0 && self.prev_shown.iter().any(|s| !s.is_empty());
+
+        // Hierarki ukuran berdasarkan jarak dari baris aktif.
+        let karaoke = self.cfg.karaoke;
+        // Karaoke: hanya baris sekarang dan baris berikutnya.
+        let slots: Vec<usize> = if karaoke {
+            vec![CENTER, CENTER + 1]
+        } else {
+            let side = self.cfg.lines_shown.clamp(1, 3) as usize;
+            (CENTER - side..=CENTER + side).collect()
+        };
+        // Teks yang digambar, sudah diromaniisasi bila opsinya aktif.
+        let max_w = (rect.width() - 32.0).max(40.0);
+        let mut sizes = [0.0f32; SLOTS];
+        for &k in &slots {
+            // Ukuran font diatur hanya via menu (config), tidak mengecil saat
+            // window diperlebar/dikecilin. Teks yang terlalu panjang dibungkus
+            // jadi beberapa baris sebagai gantinya.
+            sizes[k] = self.cfg.font_size * slot_scale(k.abs_diff(CENTER));
+            if !self.shown[k].is_empty() {
+                self.wrap[k].update(
+                    ui.ctx(),
+                    &self.shown_disp[k],
+                    sizes[k],
+                    k == CENTER,
+                    max_w,
+                );
+            }
+            if animating && !self.prev_shown[k].is_empty() {
+                self.prev_wrap[k].update(
+                    ui.ctx(),
+                    &self.prev_shown_disp[k],
+                    sizes[k],
+                    k == CENTER,
+                    max_w,
+                );
+            }
+        }
+
+        let gap = 8.0;
+        // Ukuran font tidak pernah mengecil karena window; tinggi baris murni
+        // mengikuti font. Window terlalu pendek = teks terpotong, bukan mengecil.
+        let heights: [f32; SLOTS] = std::array::from_fn(|k| {
+            sizes[k] * 1.32 * self.wrap[k].lines.len().max(1) as f32
+        });
+        let total: f32 = heights.iter().sum::<f32>() + gap * (slots.len() as f32 - 1.0);
+        let mut y = rect.center().y - total * 0.5 + self.scroll_y;
+        let lyrics_clip = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), rect.top() + HEADER_H * chrome),
+            egui::pos2(rect.right(), rect.bottom() - FOOTER_H * chrome),
+        );
+
+        ui.scope(|ui| {
+        ui.set_clip_rect(lyrics_clip);
+        for &k in &slots {
+            let cy = y + heights[k] * 0.5;
+            // Kontras teks tetap AA: hierarki dari ukuran/warna, bukan opacity.
+            let base = if k == CENTER {
+                accent
+            } else if k.abs_diff(CENTER) == 1 {
+                NEXT_FG
+            } else {
+                DIM
+            };
+            // Crossfade per slot: teks lama naik sedikit & memudar, teks baru
+            // memudar masuk di posisi akhirnya. Placeholder juga memudar saat
+            // panel "lirik tidak ditemukan" muncul.
+            let slot_fade = if panel.is_some() && k == CENTER {
+                (1.0 - chrome).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if animating && !self.prev_shown[k].is_empty() {
+                self.draw_text_wrapped(
+                    ui,
+                    egui::pos2(rect.center().x, cy - 8.0 * e),
+                    sizes[k],
+                    &self.prev_wrap[k].lines,
+                    tint(base, (1.0 - e) * slot_fade),
+                    k == CENTER,
+                );
+            }
+            if !self.shown[k].is_empty() {
+                let f = if animating { e } else { 1.0 };
+                let center = egui::pos2(rect.center().x, cy);
+                let color = tint(base, f * slot_fade);
+                if k == CENTER && self.cfg.word_karaoke && !self.cfg.romanize {
+                    if let Some(words) = active_words.filter(|w| !w.is_empty()) {
+                        self.draw_word_karaoke(ui, center, sizes[k], words, pos, color, max_w);
+                        y += heights[k] + gap;
+                        continue;
+                    }
+                }
+                self.draw_text_wrapped(
+                    ui,
+                    center,
+                    sizes[k],
+                    &self.wrap[k].lines,
+                    color,
+                    k == CENTER,
+                );
+            }
+            y += heights[k] + gap;
+        }
+        });
+
+        if let Some(state) = panel {
+            if self.current.is_some() && chrome > 0.01 {
+                self.notfound_panel(ui, rect, state, chrome);
+            }
+        }
+    }
+
+    /// Panel pengganti lirik saat lookup kosong/gagal. Hanya digambar saat
+    /// chrome terlihat; idle tetap satu baris placeholder yang tembus klik.
+    fn notfound_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        state: PanelState,
+        chrome: f32,
+    ) {
+        let area = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), rect.top() + HEADER_H),
+            egui::pos2(rect.right(), rect.bottom() - FOOTER_H),
+        );
+        if area.width() < 140.0 || area.height() < 60.0 {
+            return;
+        }
+        let a = self.cfg.opacity.clamp(0.1, 1.0) * chrome;
+        if self
+            .file_msg
+            .as_ref()
+            .is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(4))
+        {
+            self.file_msg = None;
+        }
+        let msg = self.file_msg.as_ref().map(|(m, _)| m.clone());
+        let s = panel_scale(area.height());
+        let show_icon = area.height() >= 170.0;
+        let show_desc = area.height() >= 220.0;
+        let wide = area.width() >= 380.0;
+        let gap = (10.0 * s).max(6.0);
+        let icon_d = (56.0 * s).max(40.0);
+
+        let title_font = FontId::new(20.0, egui::FontFamily::Name(SEMI.into()));
+        let desc_font = FontId::proportional(13.5);
+        let caption_font = FontId::proportional(12.0);
+
+        let (title, desc) = state.copy();
+        let wrap = (area.width() - 64.0).clamp(160.0, 360.0);
+        let desc_galley = show_desc.then(|| {
+            ui.painter()
+                .layout(desc.to_string(), desc_font.clone(), fade(NEXT_FG, a), wrap)
+        });
+
+        let caption = self.current.as_ref().map(|k| {
+            let artist = if k.artist.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", k.artist)
+            };
+            clip_text(
+                ui,
+                &format!("Dicari sebagai: {}{}", k.title, artist),
+                12.0,
+                false,
+                (area.width() - 64.0).max(80.0),
+            )
+        });
+
+        let labels: &[&str] = match state {
+            PanelState::Missing => &["Cari manual", "Buka file .lrc…"],
+            PanelState::Failed => &["Coba lagi", "Cari manual"],
+            PanelState::Loading => &[],
+        };
+        let btn_h = 40.0;
+        let btn_ws: Vec<f32> = labels
+            .iter()
+            .map(|l| (text_w(ui, l, 13.5, true) + 40.0).max(132.0))
+            .collect();
+        let btn_w = if wide {
+            btn_ws.iter().sum::<f32>() + gap
+        } else {
+            (area.width() - 32.0).clamp(120.0, 260.0)
+        };
+        let buttons_h = if labels.is_empty() {
+            0.0
+        } else if wide {
+            btn_h
+        } else {
+            btn_h * labels.len() as f32 + gap * (labels.len() - 1) as f32
+        };
+
+        let caption_h = if show_icon && caption.is_some() { 17.0 } else { 0.0 };
+        let icon_h = if show_icon { icon_d } else { 0.0 };
+        let title_h = 26.0;
+        let desc_h = desc_galley.as_ref().map(|g| g.size().y).unwrap_or(0.0);
+        let msg_h = if msg.is_some() { 18.0 } else { 0.0 };
+
+        let mut total = title_h;
+        for h in [icon_h, desc_h, caption_h, buttons_h, msg_h] {
+            if h > 0.0 {
+                total += gap + h;
+            }
+        }
+
+        let mut y = area.center().y - total * 0.5;
+        let cx = area.center().x;
+        let painter = ui.painter().with_clip_rect(area);
+
+        if show_icon {
+            let circle = egui::Rect::from_center_size(
+                egui::pos2(cx, y + icon_d * 0.5),
+                egui::vec2(icon_d, icon_d),
+            );
+            painter.circle_filled(circle.center(), icon_d * 0.5, fade(MENU_HOVER, a));
+            paint_search_off(&painter, circle.center(), icon_d * 0.5, fade(NEXT_FG, a));
+            y += icon_d + gap;
+        }
+
+        painter.text(
+            egui::pos2(cx, y + title_h * 0.5),
+            Align2::CENTER_CENTER,
+            title,
+            title_font,
+            fade(FG, a),
+        );
+        y += title_h;
+
+        if let Some(g) = desc_galley {
+            y += gap;
+            painter.galley(egui::pos2(cx - g.size().x * 0.5, y), g.clone(), fade(NEXT_FG, a));
+            y += g.size().y;
+        }
+
+        if let Some(caption) = caption.filter(|_| show_icon) {
+            y += gap;
+            painter.text(
+                egui::pos2(cx, y + caption_h * 0.5),
+                Align2::CENTER_CENTER,
+                caption,
+                caption_font,
+                fade(DIM, a),
+            );
+            y += caption_h;
+        }
+
+        let mut action = None;
+        if !labels.is_empty() {
+            y += gap;
+            let top = y;
+            for (i, label) in labels.iter().enumerate() {
+                let r = if wide {
+                    let x = cx - btn_w * 0.5
+                        + btn_ws[..i].iter().sum::<f32>()
+                        + gap * i as f32;
+                    egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(btn_ws[i], btn_h))
+                } else {
+                    egui::Rect::from_min_size(
+                        egui::pos2(cx - btn_w * 0.5, top + i as f32 * (btn_h + gap)),
+                        egui::vec2(btn_w, btn_h),
+                    )
+                };
+                if self.panel_button(ui, i, r, label, i == 0, a) {
+                    action = Some(i);
+                }
+            }
+            y = top + buttons_h;
+            if a > 0.55 {
+                let ppp = ui.ctx().pixels_per_point();
+                let r = egui::Rect::from_min_size(
+                    egui::pos2(cx - btn_w * 0.5, top),
+                    egui::vec2(btn_w, buttons_h),
+                );
+                hit::set_panel_rect(
+                    (r.left() * ppp) as i32,
+                    (r.top() * ppp) as i32,
+                    (r.width() * ppp) as i32,
+                    (r.height() * ppp) as i32,
+                );
+            }
+            if let Some(m) = &msg {
+                y += gap;
+                painter.text(
+                    egui::pos2(cx, y + 9.0),
+                    Align2::CENTER_CENTER,
+                    m,
+                    FontId::proportional(12.0),
+                    fade(DANGER, a),
+                );
+            }
+        }
+
+        match (state, action) {
+            (PanelState::Missing, Some(0)) | (PanelState::Failed, Some(1)) => self.open_search(),
+            (PanelState::Missing, Some(1)) => self.open_lrc_dialog(),
+            (PanelState::Failed, Some(0)) => self.retry_lookup(ui.ctx()),
+            _ => {}
+        }
+    }
+
+    fn panel_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        idx: usize,
+        rect: egui::Rect,
+        label: &str,
+        primary: bool,
+        a: f32,
+    ) -> bool {
+        let sense = if a > 0.55 {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let resp = ui.interact(rect, ui.scope_id().with(("panel-btn", idx)), sense);
+        let hovered = resp.hovered() && a > 0.55;
+        let (bg, fg) = if primary {
+            (
+                if hovered {
+                    Color32::from_rgb(0x9d, 0xf3, 0xd8)
+                } else {
+                    MINT
+                },
+                ON_MINT,
+            )
+        } else {
+            (
+                if hovered {
+                    Color32::from_rgb(0x2c, 0x31, 0x3e)
+                } else {
+                    MENU_HOVER
+                },
+                FG,
+            )
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, 10.0, fade(bg, a));
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::new(13.5, egui::FontFamily::Name(SEMI.into())),
+            fade(fg, a),
+        );
+        if a > 0.55 {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+        } else {
+            false
         }
     }
 
     fn context_menu(&mut self, ctx: &egui::Context) {
+        // Posisi disimpan dalam koordinat layar: menunya jendela sendiri,
+        // ukurannya tidak ikut mengecil bersama jendela lirik.
+        let origin = ctx
+            .input(|i| i.viewport().outer_rect)
+            .map_or(egui::Pos2::ZERO, |r| r.min);
+
         if ctx.input(|i| i.pointer.secondary_clicked()) {
-            self.menu = ctx.input(|i| i.pointer.interact_pos());
+            self.menu = ctx
+                .input(|i| i.pointer.interact_pos())
+                .map(|p| origin + p.to_vec2());
             if self.menu.is_some() {
                 hit::set_passthrough(false);
+                self.menu_sub = None;
+                self.menu_frames = 0;
             }
         }
-        let Some(pos) = self.menu else { return };
+        let Some(pos) = self.menu else {
+            return;
+        };
+        self.menu_frames = self.menu_frames.saturating_add(1);
 
-        egui::Area::new(egui::Id::unique("ctx-menu"))
-            .fixed_pos(pos)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(190.0);
-                    let ct = if self.cfg.click_through {
-                        "Click-through: ON"
-                    } else {
-                        "Click-through: OFF"
-                    };
-                    if ui.button(ct).clicked() {
-                        self.cfg.click_through = !self.cfg.click_through;
-                        hit::set_passthrough(self.cfg.click_through);
-                        self.cfg.save();
-                        self.menu = None;
-                    }
-                    let lines = if self.cfg.lines_shown > 1 {
-                        "Lines: 2"
-                    } else {
-                        "Lines: 1"
-                    };
-                    if ui.button(lines).clicked() {
-                        self.cfg.lines_shown = if self.cfg.lines_shown > 1 { 1 } else { 2 };
-                        self.cfg.save();
-                        self.menu = None;
-                    }
-                    if ui.button("Reload lyrics").clicked() {
-                        self.reload_lyrics();
-                        self.menu = None;
-                    }
-                    if ui.button("Search on LRCLIB").clicked() {
-                        if let Some(k) = self.current.as_ref() {
-                            let q = format!("{} {}", k.title, k.artist)
-                                .replace(' ', "+")
-                                .replace('&', "%26");
-                            let url = format!("https://lrclib.net/search?q={q}");
-                            let _ = std::process::Command::new("cmd")
-                                .args(["/C", "start", "", &url])
-                                .spawn();
+        let mon = ctx
+            .input(|i| i.viewport().monitor_size)
+            .unwrap_or(egui::vec2(1920.0, 1080.0));
+        let h = self.menu_h.max(120.0).min((mon.y - 40.0).max(240.0));
+        // Menu dibuka sedikit ke kanan-bawah kursor supaya tidak menutupi
+        // tombol yang baru diklik; kalau mepet tepi kanan layar, dibuka ke
+        // kiri kursor saja.
+        let ox = 12.0;
+        let oy = 12.0;
+        let x = if pos.x + ox + MENU_W + 4.0 > mon.x {
+            (pos.x - MENU_W - ox).max(4.0)
+        } else {
+            pos.x + ox
+        };
+        let y = (pos.y + oy).clamp(4.0, (mon.y - h - 4.0).max(4.0));
+
+        let mut close = false;
+        let mut quit = false;
+        let mut content_h = 0.0f32;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("menu-window"),
+            egui::ViewportBuilder::default()
+                .with_title("Menu")
+                .with_inner_size([MENU_W, h])
+                .with_position([x, y])
+                .with_decorations(false)
+                .with_transparent(true)
+                .with_always_on_top()
+                .with_resizable(false),
+            |ui, _class| {
+                ui.ctx().set_visuals(egui::Visuals::dark());
+                // Klik di luar menu (window lain aktif) menutup menu. Dua frame
+                // pertama belum tentu sudah fokus, jadi jangan langsung tutup.
+                if self.menu_frames > 2 && ui.input(|i| i.viewport().focused == Some(false)) {
+                    close = true;
+                    self.menu_closed_at = Some(Instant::now());
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+                egui::Frame::NONE
+                    .fill(MENU_BG)
+                    .stroke(egui::Stroke::new(1.0, MENU_LINE))
+                    .corner_radius(12.0)
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width(MENU_W - 14.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                        let inner = egui::ScrollArea::vertical()
+                            .max_height((h - 16.0).max(60.0))
+                            .show(ui, |ui| {
+                        ui.set_width(MENU_W - 24.0);
+
+                        if menu_row(ui, "Cari lagu…", Some(("Ctrl+F", DIM)), false) {
+                            self.open_search();
+                            close = true;
                         }
-                        self.menu = None;
-                    }
-                    if ui.button("Reset offset").clicked() {
-                        self.cfg.offset_ms = 0;
-                        self.cfg.save();
-                        self.menu = None;
-                    }
-                    if ui.button("Hide until next track").clicked() {
-                        self.hidden = true;
-                        self.menu = None;
-                    }
-                    if ui.button("Quit").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                });
-            });
 
-        if ctx.input(|i| i.pointer.primary_clicked()) {
+                        if menu_row(
+                            ui,
+                            "Selalu di atas",
+                            self.cfg.topmost.then_some(("✓", MINT)),
+                            false,
+                        ) {
+                            self.set_topmost(!self.cfg.topmost);
+                            close = true;
+                        }
+
+                        if menu_row(
+                            ui,
+                            "Klik tembus jendela",
+                            Some(("Ctrl+Alt+T", DIM)),
+                            false,
+                        ) {
+                            self.cfg.click_through = !self.cfg.click_through;
+                            hit::set_passthrough(self.cfg.click_through);
+                            self.cfg.save();
+                            close = true;
+                        }
+                        // Sumber pemutar: hanya sesi yang sedang membawa lagu.
+                        let live = self.sessions.load_full();
+                        if !live.is_empty() {
+                            menu_sep(ui);
+                            let auto = self.cfg.source_app.is_none();
+                            if menu_row(
+                                ui,
+                                "Sumber pemutar: Otomatis",
+                                auto.then_some(("✓", MINT)),
+                                false,
+                            ) {
+                                self.set_source(None);
+                                close = true;
+                            }
+                            for s in live.iter() {
+                                let sel = self
+                                    .cfg
+                                    .source_app
+                                    .as_deref()
+                                    .is_some_and(|a| a.eq_ignore_ascii_case(&s.app_id));
+                                let label = app_label(&s.app_id);
+                                let hint = if s.playing { "▶" } else { "⏸" };
+                                let hint = (hint, if sel { MINT } else { DIM });
+                                if menu_row(ui, &label, Some(hint), false) {
+                                    self.set_source(Some(s.app_id.clone()));
+                                    close = true;
+                                }
+                            }
+                        }
+                        // Tombol dulu; transliterasi belum ada sumbernya.
+                        let roman_hint = if self.cfg.romanize {
+                            ("✓", MINT)
+                        } else {
+                            ("R", DIM)
+                        };
+                        if menu_row(ui, "Romanisasi lirik", Some(roman_hint), false) {
+                            self.set_romanize(ctx, !self.cfg.romanize);
+                            close = true;
+                        }
+                        if menu_row(
+                            ui,
+                            "Mode karaoke",
+                            self.cfg.karaoke.then_some(("✓", MINT)),
+                            false,
+                        ) {
+                            self.cfg.karaoke = !self.cfg.karaoke;
+                            self.cfg.save();
+                            close = true;
+                        }
+                        menu_sep(ui);
+
+                        if menu_row(ui, "Perbesar font", Some(("Ctrl+=", DIM)), false) {
+                            self.bump_font(2.0);
+                            close = true;
+                        }
+                        if menu_row(ui, "Perkecil font", Some(("Ctrl+-", DIM)), false) {
+                            self.bump_font(-2.0);
+                            close = true;
+                        }
+                        // Pilihan warna/font/baris dibuka sebagai submenu, bukan
+                        // diputar satu per satu.
+                        let sub = self.menu_sub;
+                        let hex = self.cfg.text_color.trim_start_matches('#').to_string();
+                        let hex_color = config::parse_hex(&self.cfg.text_color).unwrap_or(MINT);
+                        if menu_row(ui, "Warna teks", Some((&hex, hex_color)), false) {
+                            self.menu_sub = if sub == Some(MenuSub::Color) {
+                                None
+                            } else {
+                                Some(MenuSub::Color)
+                            };
+                        }
+                        if sub == Some(MenuSub::Color) {
+                            for (name, value) in PALETTE {
+                                let hint = (value, config::parse_hex(value).unwrap_or(DIM));
+                                if menu_row(ui, &format!("    {name}"), Some(hint), false) {
+                                    self.cfg.text_color = value.to_string();
+                                    self.cfg.save();
+                                    close = true;
+                                }
+                            }
+                        }
+                        let font_name = self.cfg.font.clone();
+                        if menu_row(ui, "Font lirik", Some((&font_name, DIM)), false) {
+                            self.menu_sub = if sub == Some(MenuSub::Font) {
+                                None
+                            } else {
+                                Some(MenuSub::Font)
+                            };
+                        }
+                        if sub == Some(MenuSub::Font) {
+                            for &(name, _) in FONTS {
+                                if menu_row(ui, &format!("    {name}"), None, false) {
+                                    self.cfg.font = name.to_string();
+                                    load_fonts(ctx, name);
+                                    self.cfg.save();
+                                    close = true;
+                                }
+                            }
+                        }
+                        let rows = format!("{} ›", self.cfg.lines_shown.clamp(1, 3));
+                        if menu_row(ui, "Jumlah baris", Some((&rows, DIM)), false) {
+                            self.menu_sub = if sub == Some(MenuSub::Rows) {
+                                None
+                            } else {
+                                Some(MenuSub::Rows)
+                            };
+                        }
+                        if sub == Some(MenuSub::Rows) {
+                            for n in 1..=3u8 {
+                                let hint = format!("{n} baris");
+                                if menu_row(ui, &format!("    {hint}"), None, false) {
+                                    self.cfg.lines_shown = n;
+                                    self.cfg.save();
+                                    close = true;
+                                }
+                            }
+                        }
+                        if menu_row(
+                            ui,
+                            "Latar teks",
+                            self.cfg.backdrop.then_some(("✓", MINT)),
+                            false,
+                        ) {
+                            self.cfg.backdrop = !self.cfg.backdrop;
+                            self.cfg.save();
+                            close = true;
+                        }
+                        // Slider opasitas background panel utama.
+                        {
+                            let w = ui.available_width();
+                            let (hdr, _) =
+                                ui.allocate_exact_size(egui::vec2(w, 22.0), egui::Sense::hover());
+                            ui.painter().text(
+                                hdr.left_center() + egui::vec2(12.0, 0.0),
+                                Align2::LEFT_CENTER,
+                                "Opasitas latar",
+                                FontId::proportional(13.0),
+                                FG,
+                            );
+                            let pct = format!(
+                                "{:.0}%",
+                                self.cfg.bg_opacity.clamp(0.1, 1.0) * 100.0
+                            );
+                            ui.painter().text(
+                                hdr.right_center() - egui::vec2(12.0, 0.0),
+                                Align2::RIGHT_CENTER,
+                                pct,
+                                FontId::proportional(12.0),
+                                MINT,
+                            );
+                            let (srect, sresp) = ui.allocate_exact_size(
+                                egui::vec2(w, 22.0),
+                                egui::Sense::click_and_drag(),
+                            );
+                            let track = egui::Rect::from_min_max(
+                                egui::pos2(srect.left() + 14.0, srect.center().y - 2.5),
+                                egui::pos2(srect.right() - 14.0, srect.center().y + 2.5),
+                            );
+                            if sresp.dragged() || sresp.clicked() {
+                                if let Some(pos) = sresp.interact_pointer_pos() {
+                                    let t = ((pos.x - track.left()) / track.width())
+                                        .clamp(0.0, 1.0);
+                                    self.cfg.bg_opacity = 0.1 + t * 0.9;
+                                }
+                            }
+                            if sresp.drag_stopped() || sresp.clicked() {
+                                self.cfg.save();
+                            }
+                            let frac = ((self.cfg.bg_opacity - 0.1) / 0.9).clamp(0.0, 1.0);
+                            let fill_w = track.width() * frac;
+                            let painter = ui.painter();
+                            painter.rect_filled(track, 2.5, PANEL_LINE);
+                            painter.rect_filled(
+                                egui::Rect::from_min_size(
+                                    track.min,
+                                    egui::vec2(fill_w, track.height()),
+                                ),
+                                2.5,
+                                MINT,
+                            );
+                            let knob = egui::pos2(track.left() + fill_w, track.center().y);
+                            painter.circle_filled(
+                                knob,
+                                if sresp.hovered() || sresp.dragged() { 6.5 } else { 5.5 },
+                                MINT,
+                            );
+                        }
+                        if menu_row(
+                            ui,
+                            "Sembunyikan saat jeda",
+                            self.cfg.hide_paused.then_some(("✓", MINT)),
+                            false,
+                        ) {
+                            self.cfg.hide_paused = !self.cfg.hide_paused;
+                            self.cfg.save();
+                            close = true;
+                        }
+                        menu_sep(ui);
+
+                        if menu_row(ui, "Reload lirik", None, false) {
+                            self.reload_lyrics();
+                            close = true;
+                        }
+                        let (cache_n, cache_b) = lyrics::cache_stats();
+                        let cache_hint = format!("{cache_n} file · {} KB", cache_b / 1024);
+                        if menu_row(ui, "Bersihkan cache lirik", Some((&cache_hint, DIM)), false) {
+                            self.clear_lyrics_cache(ctx);
+                            close = true;
+                        }
+                        if menu_row(ui, "Ambil ulang: Boidu", None, false) {
+                            self.refetch_from(ctx, "boidu");
+                            close = true;
+                        }
+                        if menu_row(ui, "Ambil ulang: AMLL", None, false) {
+                            self.refetch_from(ctx, "amll");
+                            close = true;
+                        }
+                        if menu_row(ui, "Ambil ulang: LRCLIB", None, false) {
+                            self.refetch_from(ctx, "lrclib");
+                            close = true;
+                        }
+                        if menu_row(ui, "Cari di LRCLIB", None, false) {
+                            if let Some(k) = self.current.as_ref() {
+                                let q = format!("{} {}", k.title, k.artist)
+                                    .replace(' ', "+")
+                                    .replace('&', "%26");
+                                let url = format!("https://lrclib.net/search?q={q}");
+                                let _ = std::process::Command::new("cmd")
+                                    .args(["/C", "start", "", &url])
+                                    .spawn();
+                            }
+                            close = true;
+                        }
+                        let off = format!("{:+.1} dtk", self.cfg.offset_ms as f32 / 1000.0);
+                        if menu_row(ui, "Reset offset lagu ini", Some((&off, DIM)), false) {
+                            self.reset_offset();
+                            close = true;
+                        }
+                        if menu_row(ui, "Sembunyikan sampai ganti lagu", None, false) {
+                            self.hidden = true;
+                            close = true;
+                        }
+                        menu_sep(ui);
+
+                        if menu_row(ui, "Keluar", None, true) {
+                            quit = true;
+                            close = true;
+                        }
+                            });
+                        // Window pas dengan isi: hasil ukuran disimpan untuk
+                        // frame berikutnya lewat variabel luar.
+                        content_h = inner.inner_rect.height() + 16.0;
+                    });
+            },
+        );
+        if quit {
+            self.quit = true;
+        }
+        if content_h > 0.0 {
+            self.menu_h = content_h;
+        }
+        if close {
             self.menu = None;
+            self.menu_sub = None;
+            self.menu_frames = 0;
         }
     }
 }
@@ -414,38 +3902,289 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // eframe memasang WS_CAPTION lagi setelah install(); rapikan tiap frame (no-op kalau sudah bersih).
+        hit::enforce_borderless();
+        // Builder hanya bisa always-on-top; status pin dari config diterapkan di sini.
+        if !self.level_applied {
+            self.level_applied = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.cfg.topmost {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            }));
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
+            self.open_search();
+        }
+        // Pintasan menu. Hanya sampai saat window fokus; klik tembus tetap
+        // dilepas lewat taskbar / Alt+Tab.
+        if ctx.input_mut(|i| {
+            i.modifiers.ctrl && i.modifiers.alt && i.consume_key(egui::Modifiers::CTRL, egui::Key::T)
+        }) {
+            self.cfg.click_through = !self.cfg.click_through;
+            hit::set_passthrough(self.cfg.click_through);
+            self.cfg.save();
+        }
+        // Saat jendela modal terbuka, pintasan overlay dimatikan supaya ketikan
+        // stempel (Spasi/Backspace) tidak memicu aksi lain.
+        let modal = self.search_win.open || self.sync_win.open;
+        if !modal && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::K)) {
+            self.cfg.karaoke = !self.cfg.karaoke;
+            self.cfg.save();
+        }
+        if !modal && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::R)) {
+            self.set_romanize(&ctx, !self.cfg.romanize);
+        }
+        // C: masuk/keluar mode bersih tanpa perlu kursor ke header.
+        if !modal && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::C)) {
+            self.toggle_clear();
+        }
+        // Geser offset lirik lagu ini 0,1 dtk: [ = lebih awal, ] = lebih telat.
+        if !modal
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::OpenBracket))
+        {
+            self.bump_offset(-100);
+        }
+        if !modal
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::CloseBracket))
+        {
+            self.bump_offset(100);
+        }
+        // Ukuran font: Ctrl+= perbesar, Ctrl+- perkecil.
+        if !modal {
+            let zoom_in = ctx.input(|i| {
+                i.modifiers.ctrl
+                    && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals))
+            });
+            let zoom_out = ctx
+                .input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Minus));
+            if zoom_in {
+                self.bump_font(2.0);
+            }
+            if zoom_out {
+                self.bump_font(-2.0);
+            }
+        }
+        // H menampilkan lagi lirik yang disembunyikan dari menu.
+        if !modal && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::H)) {
+            self.hidden = false;
+        }
         while let Ok(s) = self.rx.try_recv() {
             self.on_snapshot(&ctx, s);
         }
-        hit::set_toolbar_height(TOOLBAR_H as i32);
-        // Menu terbuka = jendela harus menerima klik walau click-through aktif.
-        hit::set_passthrough(self.cfg.click_through && self.menu.is_none());
+        while let Ok((seq, r)) = self.search_rx.try_recv() {
+            if seq != self.search_gen {
+                continue;
+            }
+            let w = &mut self.search_win;
+            w.busy = false;
+            match r {
+                Some(list) => {
+                    w.failed = false;
+                    w.selected = (!list.is_empty()).then_some(0);
+                    w.results = list;
+                }
+                None => {
+                    w.failed = true;
+                    w.selected = None;
+                    w.results.clear();
+                }
+            }
+        }
+        // Auto-fit tinggi window saat mode/ukuran font berganti: karaoke = 2
+        // baris (aktif + next), biasa = 5 baris. User tetap bebas mengubah
+        // tinggi manual; fit hanya berjalan saat kunci berubah.
+        let fit_key = Some((
+            self.cfg.karaoke,
+            self.cfg.lines_shown,
+            self.cfg.font_size as i32,
+        ));
+        if self.fit_key != fit_key && self.current.is_some() {
+            self.fit_key = fit_key;
+            let rows = if self.cfg.karaoke {
+                2.0
+            } else {
+                // Biasa: aktif + sisi, minimal 5 baris sesuai permintaan.
+                (1 + 2 * self.cfg.lines_shown.clamp(1, 3) as u32).max(5) as f32
+            };
+            let line_h = self.cfg.font_size * 1.32;
+            let want = (line_h * rows + 24.0 + HEADER_H + FOOTER_H).round();
+            let mon_h = ctx
+                .input(|i| i.viewport().monitor_size)
+                .map_or(1080.0, |m| m.y);
+            // Lebar window tidak diubah; hanya tinggi yang disesuaikan.
+            let w = ctx
+                .input(|i| i.viewport().inner_rect)
+                .map_or(720.0, |r| r.width());
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                w,
+                want.clamp(120.0, mon_h * 0.8),
+            )));
+        }
+        // Mode klik-tembus: window sama sekali tidak bisa diklik (header dan
+        // footer ikut tembus) sampai user mengaktifkannya lewat taskbar atau
+        // Alt+Tab. Mode biasa: chrome muncul saat kursor di atas window.
+        let hovered = hit::cursor_over_window();
+        let show_chrome =
+            self.menu.is_some() || hit::is_foreground() || (!self.cfg.click_through && hovered);
+
+        let ppp = ctx.pixels_per_point();
+        hit::set_chrome_heights(
+            (HEADER_H * ppp) as i32,
+            (FOOTER_H * ppp) as i32,
+        );
+        hit::set_panel_rect(0, 0, 0, 0);
+        // Tak ada chrome = overlay tak terlihat, jadi seluruh window tembus klik.
+        hit::set_full_passthrough(!show_chrome);
+        // Selama window tidak aktif, semua klik dilewatkan termasuk chrome.
+        hit::set_passthrough(self.cfg.click_through && !show_chrome);
+        hit::update_transparency();
 
         // Simpan geometri di memori tiap frame; ditulis ke disk saat app ditutup
         // (Drop), supaya quit lewat menu ikut tersimpan.
         if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
             let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-            if !minimized && r.min.x > -10_000.0 {
+            if !minimized && r.min.x > -10_000.0 && self.menu.is_none() {
                 self.cfg.pos = (r.min.x, r.min.y);
                 self.cfg.width = r.width();
                 self.cfg.height = r.height();
             }
+            // Monitor dicabut / resolusi berubah: window bisa berada di luar
+            // seluruh desktop virtual. Tarik kembali ke pojok kiri atas.
+            if !minimized {
+                let (vx, vy, vw, vh) = hit::virtual_screen();
+                let outside = r.max.x < vx as f32
+                    || r.min.x > (vx + vw) as f32
+                    || r.max.y < vy as f32
+                    || r.min.y > (vy + vh) as f32;
+                if outside {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                        60.0, 60.0,
+                    )));
+                }
+            }
         }
+
+        let chrome = ctx.animate_value_with_time(
+            egui::Id::unique("chrome"),
+            if show_chrome { 1.0 } else { 0.0 },
+            CHROME_ANIM,
+        );
 
         if !self.hidden {
-            let alpha =
-                (self.cfg.background_alpha.clamp(0.0, 1.0) * self.cfg.opacity.clamp(0.1, 1.0) * 255.0)
-                    as u8;
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(Color32::from_black_alpha(alpha)))
-                .show(ui, |ui| {
-                    self.toolbar(ui, &ctx);
-                    self.lyrics_ui(ui);
-                });
+            let panel_rect = ui.max_rect();
+            let bg_op = self.cfg.bg_opacity.clamp(0.1, 1.0);
+            let alpha = (chrome * bg_op * 255.0).max(0.0) as u8;
+            let painter = ui.painter();
+            painter.rect_filled(
+                panel_rect,
+                16.0,
+                Color32::from_rgba_unmultiplied(
+                    PANEL_BG.r(),
+                    PANEL_BG.g(),
+                    PANEL_BG.b(),
+                    alpha,
+                ),
+            );
+            painter.rect_stroke(
+                panel_rect,
+                16.0,
+                egui::Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(
+                        PANEL_LINE.r(),
+                        PANEL_LINE.g(),
+                        PANEL_LINE.b(),
+                        (chrome * bg_op.max(0.2) * 255.0) as u8,
+                    ),
+                ),
+                egui::StrokeKind::Inside,
+            );
+
+            // Geser window dari area kosong mana pun (lirik, sela, footer),
+            // bukan cuma judul. Tombol tetap menang karena didaftarkan setelah
+            // ini: egui memilih widget teratas pada layer yang sama.
+            let drag = ui.interact(
+                panel_rect,
+                egui::Id::unique("window-drag"),
+                egui::Sense::drag(),
+            );
+            self.drag_window(&ctx, &drag);
+
+            // Auto-hide saat jeda / tidak ada lagu: fade-out 0,4 dtk setelah
+            // 1,5 dtk diam. Chrome tetap bisa muncul saat kursor mendekat.
+            let idle_fade = if self.cfg.hide_paused
+                && !show_chrome
+                && (!self.snap.has_track() || !self.snap.playing)
+            {
+                let t = self.last_playing.elapsed().as_secs_f32();
+                (1.0 - (t - 1.5) / 0.4).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if idle_fade > 0.01 {
+                self.lyrics_ui(ui, panel_rect, chrome, idle_fade);
+            }
+            ui.scope(|ui| {
+                ui.set_clip_rect(panel_rect);
+                ui.set_opacity(chrome);
+                self.chrome_ui(ui, &ctx, panel_rect);
+            });
             self.context_menu(&ctx);
         }
+        self.search_window(&ctx);
+        self.sync_window(&ctx);
 
-        let wait = if self.snap.playing { 16 } else { 250 };
+        // Toast singkat (offset berubah, lirik manual dipakai, info per-kata).
+        if let Some((msg, t, dur)) = self.toast.clone() {
+            let age = t.elapsed().as_secs_f32();
+            if age > dur {
+                self.toast = None;
+            } else {
+                let fade_out = 0.5_f32.min(dur * 0.4);
+                let a = ((dur - age) / fade_out).clamp(0.0, 1.0);
+                let rect = ui.max_rect();
+                let w = text_w(ui, &msg, 13.0, true) + 28.0;
+                let c = egui::pos2(rect.center().x, rect.bottom() - FOOTER_H - 26.0);
+                let r = egui::Rect::from_center_size(c, egui::vec2(w, 28.0));
+                ui.painter().rect_filled(
+                    r,
+                    14.0,
+                    Color32::from_rgba_unmultiplied(0x1e, 0x20, 0x29, (a * 245.0) as u8),
+                );
+                ui.painter().text(
+                    c,
+                    Align2::CENTER_CENTER,
+                    &msg,
+                    FontId::new(13.0, egui::FontFamily::Name(SEMI.into())),
+                    Color32::from_rgba_unmultiplied(0x8c, 0xf0, 0xcf, (a * 255.0) as u8),
+                );
+            }
+            ctx.request_repaint();
+        }
+
+        // Hover dipantau dari kursor OS, jadi tetap butuh repaint walau musik
+        // diam. 30 fps cukup untuk lirik/karaoke; saat jeda dan chrome
+        // tersembunyi turun ke 10 fps supaya overlay diam hemat CPU.
+        let chrome_animating = chrome > 0.0 && chrome < 1.0;
+        let fade_running = self.cfg.hide_paused
+            && !self.snap.playing
+            && self.last_playing.elapsed() < Duration::from_millis(2_000);
+        let wait = if self.snap.playing
+            || show_chrome
+            || chrome_animating
+            || fade_running
+            || self.toast.is_some()
+            || self.menu.is_some()
+        {
+            33
+        } else {
+            100
+        };
+        if self.quit {
+            self.cfg.save();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         ctx.request_repaint_after(Duration::from_millis(wait));
     }
 }
@@ -453,5 +4192,62 @@ impl eframe::App for App {
 impl Drop for App {
     fn drop(&mut self) {
         self.cfg.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_width_stacks_more_than_two_lines() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            let tokens: Vec<String> = (0..6).map(|i| i.to_string()).collect();
+            let breaks = wrap_breaks(&tokens, 10.0, egui::FontId::proportional(14.0), ctx);
+            assert!(breaks.len() > 1, "teks sempit harus pecah lebih dari 2 baris");
+            assert_eq!(join_lines(&tokens, &breaks).concat(), "012345");
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn join_lines_splits_every_break() {
+        let tokens: Vec<String> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(join_lines(&tokens, &[1, 3]), vec!["a", "bc", "de"]);
+        assert_eq!(join_lines(&tokens, &[]), vec!["abcde"]);
+    }
+
+    #[test]
+    fn panel_scale_stays_in_range() {
+        assert_eq!(panel_scale(400.0), 1.0);
+        let mid = panel_scale(242.0);
+        assert!(mid < 0.9 && mid > 0.7);
+        assert!(panel_scale(120.0) >= 0.72);
+    }
+
+    #[test]
+    fn decode_lrc_reads_utf16_le_and_utf8() {
+        let text = "[00:01.00] halo";
+        let mut le = vec![0xFF, 0xFE];
+        for u in text.encode_utf16() {
+            le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_lrc(&le), text);
+        assert_eq!(decode_lrc(text.as_bytes()), text);
+    }
+
+    #[test]
+    fn panel_copy_matches_state() {
+        assert_eq!(PanelState::Missing.copy().0, "Lirik tidak ditemukan");
+        assert_eq!(PanelState::Failed.copy().0, "Tidak bisa menghubungi LRCLIB");
+        assert_eq!(
+            PanelState::Loading.copy().1,
+            "Menghubungi LRCLIB untuk lagu ini."
+        );
+        assert!(PanelState::from_lookup(&Lookup::Found(lyrics::Lyrics::default())).is_none());
     }
 }

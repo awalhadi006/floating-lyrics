@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<title>Jendela Lirik</title>
+<link rel="stylesheet" href="./vendor/google-fonts/fonts.css">
+<script src="./vendor/open-from-disk.js" data-key="edb483cf-e2cf-4036-8172-1025217866d2" data-page="Main.dc.html" onerror="if(location.protocol==='file:')document.addEventListener('DOMContentLoaded',function(){document.body.textContent='This page needs the files beside it. Extract the whole .zip file first, then open the page from the extracted folder.'})"></script>
+<script src="./vendor/react.js"></script>
+<script src="./vendor/react-dom.js"></script>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}button{font:inherit;color:inherit;cursor:pointer;border:0;background:none}
+.i{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.ib{width:40px;height:40px;border-radius:10px;display:grid;place-items:center;color:#c3c7d2}
+.mi{width:100%;height:40px;padding:0 12px;border-radius:8px;display:flex;align-items:center;justify-content:space-between;font-size:13.5px;text-align:left;color:#e8eaf0}
+.mi small{font-size:12px;color:#8a90a0}
+.sep{height:1px;background:#2f3340;margin:4px 6px}
+.ob{height:36px;min-width:52px;padding:0 10px;border-radius:8px;background:#232733;color:#e8eaf0;font-size:12.5px;font-weight:500}
+.cap{font-size:12px;color:#8a90a0;margin:0 0 8px}
+.dot{width:14px;height:14px;border-radius:7px;background:#8cf0cf}
+.sg{display:flex;gap:2px;padding:3px;border-radius:10px;background:#0f1117;border:1px solid #2a2d38}
+.sg button{height:28px;padding:0 14px;border-radius:7px;font-size:12.5px;color:#c3c7d2}
+.sg .on{background:rgba(140,240,207,.14);color:#8cf0cf;font-weight:600}
+.tg{height:36px;padding:0 12px;border-radius:8px;background:#232733;color:#c3c7d2;font-size:12.5px;display:flex;align-items:center;gap:6px}
+.tg b{font-size:12px}
+.tg .i{width:16px;height:16px}
+.tg.on{background:rgba(140,240,207,.14);color:#8cf0cf;font-weight:600}
+.tg:disabled{opacity:.4;cursor:default}
+</style>
+</helmet>
+<div style="width:1160px;height:560px;box-sizing:border-box;background:#0d0f14;font-family:Inter,system-ui,sans-serif;color:#e8eaf0;display:flex;gap:24px;align-items:flex-start;padding:48px 40px">
+<div style="width:800px">
+<p class="cap">Jendela lirik (transparan, selalu di atas, bisa digeser)</p>
+<div style="background:#181a21;border:1px solid #2a2d38;border-radius:16px;box-shadow:0 20px 50px rgba(0,0,0,.5);overflow:hidden">
+<div style="height:56px;display:flex;align-items:center;gap:4px;padding:0 8px 0 16px;border-bottom:1px solid #262933">
+<svg class="i" viewBox="0 0 24 24" style="color:#8cf0cf;margin-right:8px" aria-hidden="true"><path d="M9 18V5l11-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="17" cy="16" r="3"></circle></svg>
+<div style="flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px"><b style="font-weight:600">Judul Lagu</b><span style="color:#8a90a0"> · Nama Artis</span></div>
+<span style="font-size:11.5px;color:#8a90a0;margin-right:8px;white-space:nowrap">Tersinkron · LRCLIB</span>
+<button class="ib" aria-label="Selalu di atas" style="background:rgba(140,240,207,.14);color:#8cf0cf"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17v5M9 3h6l-1 6 3 3v2H7v-2l3-3z"></path></svg></button>
+<button class="ib" aria-label="Cari lagu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"></circle><path d="M20 20l-4-4"></path></svg></button>
+<button class="ib" aria-label="Menu" style="background:#232733"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="1.2"></circle><circle cx="12" cy="12" r="1.2"></circle><circle cx="12" cy="19" r="1.2"></circle></svg></button>
+<button class="ib" aria-label="Sembunyikan ke tray"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg></button>
+</div>
+<div style="height:250px;box-sizing:border-box;padding:12px 32px;display:flex;flex-direction:column;justify-content:center;gap:12px;text-align:center">
+<div style="font-size:15px;color:#8a90a0">[Baris lirik dua baris sebelumnya]</div>
+<div style="font-size:17px;color:#8a90a0">[Baris lirik sebelumnya]</div>
+<div style="font-size:26px;line-height:1.3;font-weight:700;color:#8cf0cf">Baris lirik yang sedang aktif</div>
+<div style="font-size:14px;color:#8cf0cf;opacity:.75">[romanisasi baris aktif]</div>
+<div style="font-size:18px;color:#c3c7d2">[Baris lirik berikutnya]</div>
+<div style="font-size:15px;color:#8a90a0">[Baris lirik dua baris sesudahnya]</div>
+</div>
+<div style="padding:10px 16px 14px;border-top:1px solid #262933">
+<div style="display:flex;align-items:center;gap:10px;font-size:12px;color:#8a90a0"><span>01:24</span><div style="flex:1;height:4px;border-radius:2px;background:#2a2d38"><div style="width:38%;height:4px;border-radius:2px;background:#8cf0cf"></div></div><span>03:42</span></div>
+<div style="display:flex;align-items:center;justify-content:space-between;margin-top:10px;font-size:12px;color:#8a90a0">
+<div style="display:flex;align-items:center;gap:8px">
+<div class="sg"><button class="on" aria-pressed="true">Biasa</button><button aria-pressed="false">Karaoke</button></div>
+<button class="tg on" aria-pressed="true"><b>Aa</b>Romanisasi</button>
+<button class="tg on" aria-pressed="true"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3l14 7-6 2-2 6z"></path></svg>Klik tembus</button>
+<button class="tg" disabled="" aria-label="Sorotan karaoke: per kata (hanya aktif di mode karaoke)"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5h6M12 5v14M9 19h6"></path></svg>Per kata</button>
+</div>
+<span style="display:flex;align-items:center;gap:6px"><button class="ob" aria-label="Offset minus 0,5 detik">−0,5</button><span>Offset 0,0 dtk</span><button class="ob" aria-label="Offset plus 0,5 detik">+0,5</button></span>
+</div>
+</div>
+</div>
+</div>
+<div style="width:256px">
+<p class="cap">Menu (tombol ⋮ atau klik kanan)</p>
+<div style="background:#1e2029;border:1px solid #2f3340;border-radius:12px;padding:6px;box-shadow:0 12px 32px rgba(0,0,0,.45)">
+<button class="mi">Cari lagu…<small>Ctrl+F</small></button>
+<button class="mi">Selalu di atas<svg class="i" viewBox="0 0 24 24" style="color:#8cf0cf" aria-hidden="true"><path d="M5 12l5 5 9-10"></path></svg></button>
+<button class="mi">Klik tembus jendela<small>Ctrl+Alt+T</small></button>
+<button class="mi">Romanisasi lirik<small>R</small></button>
+<button class="mi">Mode karaoke<small>K</small></button>
+<div class="sep"></div>
+<button class="mi">Ukuran font<small>Sedang ›</small></button>
+<button class="mi">Transparansi latar<small>85%</small></button>
+<button class="mi">Tema<small>Gelap ›</small></button>
+<div class="sep"></div>
+<button class="mi">Sembunyikan ke tray<small>Esc</small></button>
+<button class="mi" style="color:#ff9d9d">Keluar</button>
+</div>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1160,"height":560}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

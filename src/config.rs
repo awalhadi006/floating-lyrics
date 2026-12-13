@@ -7,15 +7,35 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     pub font_size: f32,
     pub text_color: String,
-    pub background_alpha: f32,
     pub opacity: f32,
+    /// Opasitas background panel utama saat hover/aktif (0.1..=1.0).
+    pub bg_opacity: f32,
     pub offset_ms: i64,
     pub width: f32,
     pub height: f32,
     pub pos: (f32, f32),
     pub lines_shown: u8,
     pub click_through: bool,
+    /// Mode karaoke: hanya baris aktif yang tampil, di tengah.
+    pub karaoke: bool,
+    /// Sorotan kata-per-kata (bila lirik mendukung TTML/KPOE).
+    pub word_karaoke: bool,
+    /// Tampilkan romanisasi baris aktif (romaji/romaja/pinyin).
+    pub romanize: bool,
+    pub topmost: bool,
     pub apps: Vec<String>,
+    /// Sembunyikan lirik otomatis saat lagu dijeda / tidak ada lagu.
+    pub hide_paused: bool,
+    /// Latar gelap transparan di belakang tiap baris lirik.
+    pub backdrop: bool,
+    /// Nama font pilihan (lihat `main::FONTS`).
+    pub font: String,
+    /// Offset per lagu (kunci: "judul|artis" huruf kecil), dalam milidetik.
+    pub track_offsets: std::collections::BTreeMap<String, i64>,
+    /// App id SMTC pilihan user sebagai sumber lirik; `None` = otomatis.
+    pub source_app: Option<String>,
+    /// Mode bersih: hanya lirik, tanpa header/footer/latar panel.
+    pub clear_mode: bool,
 }
 
 impl Default for Config {
@@ -23,14 +43,24 @@ impl Default for Config {
         Self {
             font_size: 42.0,
             text_color: "#FFD84A".into(),
-            background_alpha: 0.18,
             opacity: 0.95,
+            bg_opacity: 0.95,
             offset_ms: 0,
             width: 720.0,
             height: 150.0,
             pos: (200.0, 200.0),
             lines_shown: 2,
+            hide_paused: true,
+            backdrop: false,
+            font: "Inter".into(),
+            track_offsets: Default::default(),
+            source_app: None,
+            clear_mode: false,
             click_through: false,
+            karaoke: false,
+            word_karaoke: false,
+            romanize: false,
+            topmost: true,
             apps: vec![
                 "chrome".into(),
                 "msedge".into(),

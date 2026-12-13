@@ -38,7 +38,7 @@ impl PlayClock {
     }
 
     pub fn reanchor(&mut self, position: Duration, staleness: Duration, playing: bool, now: Instant) {
-        let stale = staleness.min(Duration::from_secs(5));
+        let stale = staleness;
         let pos_ref = if playing {
             position.saturating_add(stale)
         } else {
@@ -116,6 +116,23 @@ mod tests {
         assert!(
             got >= Duration::from_secs(12) && got <= Duration::from_secs(14),
             "got {got:?}"
+        );
+    }
+
+    #[test]
+    fn extrapolates_long_stale_report() {
+        // Chromium hanya melaporkan posisi sekali saat lagu mulai.
+        let mut c = PlayClock::new();
+        let t0 = Instant::now();
+        c.reanchor(Duration::from_millis(78), Duration::from_secs(182), true, t0);
+        let got = c.now(t0);
+        assert!(
+            got >= Duration::from_secs(181) && got <= Duration::from_secs(183),
+            "got {got:?}"
+        );
+        assert_eq!(
+            c.now(t0 + Duration::from_secs(5)),
+            Duration::from_millis(78 + 187_000)
         );
     }
 

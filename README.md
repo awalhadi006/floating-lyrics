@@ -1,10 +1,40 @@
-# Floating Lyrics
+<div align="center">
 
-Overlay lirik tersinkron untuk lagu YouTube yang diputar di browser Chromium.
-Membaca metadata dari SMTC Windows, mengambil lirik dari LRCLIB, menampilkannya
-sebagai window transparan always-on-top bergaya mini-lyrics.
+# 🎵 Floating Lyrics
 
-## Build
+**Lirik tersinkron yang melayang di atas semua jendela — untuk lagu YouTube yang diputar di browser Chromium.**
+
+Membaca metadata dari **SMTC Windows**, mengambil lirik dari **LRCLIB / AMLL**, lalu menampilkannya sebagai overlay transparan *always-on-top*.
+
+![Tampilan aplikasi](docs/app-window.png)
+
+</div>
+
+---
+
+## ✨ Fitur
+
+- **Overlay transparan & always-on-top** — lirik melayang di atas aplikasi apa pun, bisa digeser dan di-resize dari mana saja.
+- **Sinkron otomatis** — membaca posisi & status putar dari Windows SMTC (Chrome, Edge, Brave, Opera, Vivaldi, Spotify, foobar2000, dan lainnya).
+- **Dua mode tampilan** — `Biasa` (beberapa baris) dan `Karaoke` (satu baris aktif di tengah).
+- **Karaoke per kata** — sorotan kata demi kata bila lirik mendukung (TTML/AMLL).
+- **Romanisasi** — Jepang → romaji, Korea → romaja, Tionghoa → pinyin. Memakai bacaan resmi provider bila tersedia.
+- **Kontrol pemutar** — putar/jeda, sebelumnya/berikutnya, maju/mundur dari footer.
+- **Offset per lagu** — geser lirik ±0,5 dtk, tersimpan per judul/artis.
+- **Pencarian lirik** — jendela cari terpisah (LRCLIB + AMLL), pratinjau bertimestamp, simpan ke cache.
+- **Editor sinkron** — stempel baris teks biasa mengikuti lagu, lalu simpan sebagai LRC.
+- **Personalisasi** — warna teks, font, jumlah baris, opasitas latar (slider), latar di belakang teks.
+- **Mode bersih** — hanya lirik, tanpa header/footer/latar.
+- **Klik tembus** — body lirik meneruskan klik ke aplikasi di bawahnya.
+- **Pilih sumber** — pakai sesi pemutar tertentu bila ada beberapa aplikasi musik aktif.
+
+## 📸 Tampilan
+
+<div align="center">
+<img src="docs/screenshot.png" alt="Jendela lirik dan menu" width="760">
+</div>
+
+## 🚀 Build
 
 Prasyarat (sekali saja):
 
@@ -25,39 +55,63 @@ cargo build --release
 cargo test
 ```
 
-Binary ada di `target\release\floating-lyrics.exe`.
+Binary: `target\release\floating-lyrics.exe`.
 
-## Pakai
+> Ikon aplikasi (`assets/app.ico`) di-embed oleh `build.rs` lewat `windres`. Tanpa `windres` di `PATH`, exe tetap terbangun tanpa ikon.
 
-1. Putar lagu di YouTube (Chrome/Edge/Brave/Opera/Vivaldi).
-2. Jalankan `floating-lyrics.exe`. Window muncul di kiri-bawah layar.
-3. Geser lewat area kosong toolbar. Klik kanan untuk menu.
+## 🎧 Pakai
 
-Toolbar: `⏮` prev, `▶/⏸` play-pause, `⏭` next, `⏩` maju 10 detik, `⟳` ambil
-ulang lirik, `▲▼` offset ±100 ms, `A+/A-` ukuran font, `●` ganti warna,
-`– □ ✕` minimize/maximize/close.
+1. Putar lagu di YouTube (Chrome/Edge/Brave/Opera/Vivaldi) atau pemutar lain yang punya sesi SMTC.
+2. Jalankan `floating-lyrics.exe`.
+3. Saat kursor tidak di atas window: hanya baris lirik yang terlihat. Dekatkan kursor → panel gelap, header, baris mode, dan footer muncul (fade halus).
+4. Klik kanan atau tombol `⋮` di header untuk membuka menu. Geser window dari area mana pun.
 
-Menu klik kanan: Click-through, jumlah baris, reload lirik, cari di LRCLIB,
-reset offset, sembunyikan sampai lagu berganti, quit.
+### Pintasan
 
-## File
+| Tombol | Fungsi |
+| --- | --- |
+| `Ctrl+F` | Buka jendela Cari Lagu |
+| `Ctrl+Alt+T` | Toggle klik tembus |
+| `R` | Toggle romanisasi |
+| `K` | Toggle mode karaoke |
+| `C` | Toggle mode bersih |
+| `Ctrl+=` / `Ctrl+-` | Perbesar / perkecil font |
+| `[` / `]` | Geser offset 0,1 dtk |
+| `Esc` | Tutup menu / sembunyikan |
 
-- Config: `%APPDATA%\floating-lyrics\config.json`
-- Cache lirik: `%LOCALAPPDATA%\floating-lyrics\cache\*.lrc`
+## 📁 Lokasi berkas
 
-## Checklist uji manual
+| Isi | Lokasi |
+| --- | --- |
+| Config | `%APPDATA%\floating-lyrics\config.json` |
+| Cache lirik | `%LOCALAPPDATA%\floating-lyrics\cache\*.lrc` |
+| Ikon | `assets/app.ico` |
 
-- [ ] Lagu YouTube diputar di Chrome → lirik muncul dan sinkron
-- [ ] Ganti lagu → lirik ikut berganti
-- [ ] Pause/resume → baris berhenti dan lanjut di posisi yang benar
-- [ ] Seek di YouTube → lirik lompat ke posisi baru
-- [ ] Tab browser di background → lirik tetap jalan
-- [ ] Lagu tanpa lirik di LRCLIB → tampil `♪ judul — artis`
-- [ ] Browser ditutup → tampil `♪`, tidak crash
-- [ ] Offline → lirik dari cache kalau pernah diambil
-- [ ] Drag toolbar menggeser window
-- [ ] Tombol transport mengendalikan pemutaran
-- [ ] `A+`/`A-`, `●`, 1 vs 2 baris berfungsi
-- [ ] Click-through ON → klik di area lirik tembus ke aplikasi lain, toolbar
-      masih bisa diklik untuk mematikannya
-- [ ] Minimize / maximize / close
+## 🧱 Struktur
+
+```
+src/
+  main.rs      # UI egui: overlay, header/footer, menu, jendela cari & sinkron
+  media.rs     # Pembaca SMTC + perintah transport
+  lyrics.rs    # Fetch LRCLIB/AMLL, parsing LRC, cache
+  ttml.rs      # Parser TTML (karaoke per kata + romanisasi resmi)
+  romaji.rs    # Romanisasi Jepang/Korea/Tionghoa
+  sync.rs      # Jam putar (ekstrapolasi posisi)
+  hit.rs       # Hit-testing, click-through, drag window
+  config.rs    # Persistensi setelan
+assets/        # Font Inter, ikon
+design/        # Referensi desain (HTML mockup)
+docs/          # Gambar & catatan
+```
+
+## ⚠️ Catatan
+
+- Renderer sengaja **OpenGL (Glow)**, bukan wgpu: surface wgpu/DX12 di mesin ini tidak mendukung alpha sehingga window jadi hitam pekat.
+- `enforce_borderless()` membuang `WS_CAPTION`/`WS_THICKFRAME` agar Windows 11 tidak menggambar tepi/bayangan.
+- `–` (minimize) tetap bisa dipulihkan lewat ikon taskbar.
+
+---
+
+<div align="center">
+Dibuat dengan 🦀 Rust + <a href="https://github.com/emilk/egui">egui</a>
+</div>
