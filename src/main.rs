@@ -639,6 +639,25 @@ fn compact_for(prev: Option<bool>, needed: f32, avail: f32) -> bool {
     }
 }
 
+/// Frame tenang sebelum layout footer boleh ikut lebar baru (~0,1 dtk @30fps).
+const LAYOUT_SETTLE_FRAMES: u8 = 3;
+
+/// Lebar untuk layout footer. Saat window di-drag lebar berubah tiap frame;
+/// layout dibekukan sampai lebarnya diam beberapa frame supaya chip dan
+/// tombol transport tidak dihitung ulang tiap piksel.
+fn settle_width(layout: f32, probe: f32, probe_n: u8, live: f32) -> (f32, f32, u8) {
+    if layout <= 0.0 {
+        return (live, live, 0);
+    }
+    if (live - probe).abs() < 0.5 {
+        let n = probe_n.saturating_add(1);
+        let layout = if n >= LAYOUT_SETTLE_FRAMES { live } else { layout };
+        (layout, probe, n)
+    } else {
+        (layout, live, 0)
+    }
+}
+
 fn fade(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * a.clamp(0.0, 1.0)) as u8)
 }
@@ -966,6 +985,12 @@ struct App {
     fit_key: Option<(bool, u8, i32)>,
     /// Tampilan footer terakhir (true = ikon saja), untuk histeresis lebar.
     footer_compact: Option<bool>,
+    /// Lebar yang dipakai untuk keputusan layout footer; hanya ikut lebar
+    /// window setelah drag berhenti beberapa frame.
+    layout_w: f32,
+    /// Lebar window frame lalu dan berapa frame lamanya tidak berubah.
+    probe_w: f32,
+    probe_n: u8,
     /// Keluar diminta dari menu (viewport menu tidak boleh menutup dirinya).
     quit: bool,
     /// WindowLevel dikirim sekali di frame pertama (builder hanya set always-on-top).
@@ -1142,6 +1167,9 @@ impl App {
             menu_h: 480.0,
             fit_key,
             footer_compact: None,
+            layout_w: 0.0,
+            probe_w: 0.0,
+            probe_n: 0,
             quit: false,
             level_applied: false,
             shown: std::array::from_fn(|_| String::new()),
@@ -2571,6 +2599,15 @@ impl App {
         }
     }
 
+    /// Lebar layout footer yang sudah tenang; lihat [`settle_width`].
+    fn stable_layout_width(&mut self, live: f32) -> f32 {
+        let (layout, probe, n) = settle_width(self.layout_w, self.probe_w, self.probe_n, live);
+        self.layout_w = layout;
+        self.probe_w = probe;
+        self.probe_n = n;
+        layout
+    }
+
     fn footer_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: egui::Rect) {
         // Mockup rev2: garis atas, bar progres + waktu, lalu baris kedua
         // dengan mode/toggle di kiri dan offset di kanan.
@@ -2586,6 +2623,7 @@ impl App {
             border,
         );
         let pad_x = 16.0;
+        let lay_w = self.stable_layout_width(rect.width());
         let row1_y = rect.top() + 14.0;
 
         // Baris pertama: waktu | progres | waktu (satu baris).
@@ -2658,11 +2696,15 @@ impl App {
             + transport_min
             + 8.0
             + right_full_w;
-        let compact = compact_for(
-            self.footer_compact,
-            needed_full,
-            rect.width() - 2.0 * pad_x,
-        );
+        let live_avail = rect.width() - 2.0 * pad_x;
+        let settled = (rect.width() - lay_w).abs() < 0.5;
+        let compact = if settled {
+            compact_for(self.footer_compact, needed_full, live_avail)
+        } else {
+            // Saat drag label hanya boleh dilepas, tidak dikembalikan: tidak
+            // ada kedip bolak-balik sampai lebar window berhenti berubah.
+            self.footer_compact.unwrap_or(false) || needed_full > live_avail
+        };
         self.footer_compact = Some(compact);
         let mut x = cx;
 
@@ -2862,8 +2904,14 @@ impl App {
             ("forward", Icon::Forward, Command::Forward10, "Maju"),
             ("next", Icon::Next, Command::Next, "Lagu berikutnya"),
         ];
+        let lay_right_x = (rect.left() + lay_w - pad_x - right_total).max(cx);
         let tb_avail = (right_x - 10.0 - left_right).max(0.0);
-        let tb_w = ((tb_avail - 4.0 * tb_gap) / 5.0).clamp(18.0, 34.0);
+        let tb_avail_lay = (lay_right_x - 10.0 - left_right).max(0.0);
+        // Lebar tombol mengikuti lebar yang sudah tenang supaya tidak melar
+        // tiap piksel drag, tapi tetap menyusut kalau memang sedang sempit.
+        let tb_w = ((tb_avail_lay - 4.0 * tb_gap) / 5.0)
+            .min((tb_avail - 4.0 * tb_gap) / 5.0)
+            .clamp(18.0, 34.0);
         let mut tx = left_right + 8.0;
         for (id, icon, cmd, tip) in cmds {
             let r = egui::Rect::from_min_size(egui::pos2(tx, row2_y), egui::vec2(tb_w, ob_h));
@@ -4300,6 +4348,24 @@ mod tests {
         // Frame pertama: keputusan langsung.
         assert!(compact_for(None, 1000.0, 999.0));
         assert!(!compact_for(None, 1000.0, 1000.0));
+    }
+
+    #[test]
+    fn layout_width_waits_until_width_settles() {
+        // Frame pertama langsung memakai lebar window.
+        assert_eq!(settle_width(0.0, 0.0, 0, 1000.0), (1000.0, 1000.0, 0));
+        // Selama drag, layout tetap di lebar lama.
+        let (l, p, n) = settle_width(1000.0, 1000.0, 0, 1010.0);
+        assert_eq!((l, p, n), (1000.0, 1010.0, 0));
+        let (l, p, n) = settle_width(l, p, n, 1030.0);
+        assert_eq!((l, p, n), (1000.0, 1030.0, 0));
+        // Lebar diam: baru pindah setelah beberapa frame.
+        let (l, p, n) = settle_width(l, p, n, 1030.0);
+        assert_eq!((l, p, n), (1000.0, 1030.0, 1));
+        let (l, p, n) = settle_width(l, p, n, 1030.0);
+        assert_eq!((l, p, n), (1000.0, 1030.0, 2));
+        let (l, _, _) = settle_width(l, p, n, 1030.0);
+        assert_eq!(l, 1030.0);
     }
 
     #[test]
