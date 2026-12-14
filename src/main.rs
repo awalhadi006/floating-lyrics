@@ -625,9 +625,9 @@ fn panel_scale(area_h: f32) -> f32 {
     (area_h / 290.0).clamp(0.72, 1.0)
 }
 
-/// Jeda ambang footer (pt). Label hanya kembali kalau ada ruang lebih 24 pt,
+/// Jeda ambang footer (pt). Label hanya kembali kalau ada ruang lebih 80 pt,
 /// sehingga layout tidak berkedip saat lebar window di-drag di sekitar ambang.
-const FOOTER_HYSTERESIS: f32 = 24.0;
+const FOOTER_HYSTERESIS: f32 = 80.0;
 
 /// Pilih tampilan footer (label vs ikon) dengan histeresis. Tanpa ini, drag
 /// lebar sedikit di sekitar ambang membuat chip membesar-mengecil tiap frame.
@@ -639,8 +639,8 @@ fn compact_for(prev: Option<bool>, needed: f32, avail: f32) -> bool {
     }
 }
 
-/// Frame tenang sebelum layout footer boleh ikut lebar baru (~0,1 dtk @30fps).
-const LAYOUT_SETTLE_FRAMES: u8 = 3;
+/// Frame tenang sebelum layout footer boleh ikut lebar baru (~0,5 dtk @30fps).
+const LAYOUT_SETTLE_FRAMES: u8 = 15;
 
 /// Lebar untuk layout footer. Saat window di-drag lebar berubah tiap frame;
 /// layout dibekukan sampai lebarnya diam beberapa frame supaya chip dan
@@ -991,6 +991,8 @@ struct App {
     /// Lebar window frame lalu dan berapa frame lamanya tidak berubah.
     probe_w: f32,
     probe_n: u8,
+    /// Lebar panel frame lalu, untuk tahu window sedang di-resize.
+    last_panel_w: f32,
     /// Keluar diminta dari menu (viewport menu tidak boleh menutup dirinya).
     quit: bool,
     /// WindowLevel dikirim sekali di frame pertama (builder hanya set always-on-top).
@@ -1170,6 +1172,7 @@ impl App {
             layout_w: 0.0,
             probe_w: 0.0,
             probe_n: 0,
+            last_panel_w: 0.0,
             quit: false,
             level_applied: false,
             shown: std::array::from_fn(|_| String::new()),
@@ -2678,7 +2681,11 @@ impl App {
         let offset_label = format!("Offset {:.1} dtk", self.cfg.offset_ms as f32 / 1000.0);
         let label_w = text_w(ui, &offset_label, 12.0, false);
         let tb_gap = 4.0;
-        let transport_min = 5.0 * 22.0 + 4.0 * tb_gap;
+        // Lebar tombol transport penuh; dipakai juga saat menghitung kebutuhan
+        // ruang supaya chip label tidak pernah menabrak grup offset.
+        const TB_W_FULL: f32 = 34.0;
+        const TB_W_COMPACT: f32 = 28.0;
+        let transport_min = 5.0 * TB_W_FULL + 4.0 * tb_gap;
         let seg_label_w = labels
             .iter()
             .map(|l| text_w(ui, l, 12.5, true) + 28.0)
@@ -2904,14 +2911,9 @@ impl App {
             ("forward", Icon::Forward, Command::Forward10, "Maju"),
             ("next", Icon::Next, Command::Next, "Lagu berikutnya"),
         ];
-        let lay_right_x = (rect.left() + lay_w - pad_x - right_total).max(cx);
-        let tb_avail = (right_x - 10.0 - left_right).max(0.0);
-        let tb_avail_lay = (lay_right_x - 10.0 - left_right).max(0.0);
-        // Lebar tombol mengikuti lebar yang sudah tenang supaya tidak melar
-        // tiap piksel drag, tapi tetap menyusut kalau memang sedang sempit.
-        let tb_w = ((tb_avail_lay - 4.0 * tb_gap) / 5.0)
-            .min((tb_avail - 4.0 * tb_gap) / 5.0)
-            .clamp(18.0, 34.0);
+        // Lebar tombol tetap per mode: tidak melar/menyusut saat window
+        // di-drag, jadi ikon transport tidak bergerak-gerak.
+        let tb_w = if compact { TB_W_COMPACT } else { TB_W_FULL };
         let mut tx = left_right + 8.0;
         for (id, icon, cmd, tip) in cmds {
             let r = egui::Rect::from_min_size(egui::pos2(tx, row2_y), egui::vec2(tb_w, ob_h));
@@ -4142,8 +4144,15 @@ impl eframe::App for App {
         // footer ikut tembus) sampai user mengaktifkannya lewat taskbar atau
         // Alt+Tab. Mode biasa: chrome muncul saat kursor di atas window.
         let hovered = hit::cursor_over_window();
-        let show_chrome =
-            self.menu.is_some() || hit::is_foreground() || (!self.cfg.click_through && hovered);
+        // Saat window di-resize, lebar berubah tiap frame. Jangan sampai chrome
+        // sempat fade-out gara-gara status foreground yang berkedip.
+        let panel_w = ui.max_rect().width();
+        let resizing = self.last_panel_w > 0.0 && (panel_w - self.last_panel_w).abs() > 0.5;
+        self.last_panel_w = panel_w;
+        let show_chrome = self.menu.is_some()
+            || hit::is_foreground()
+            || resizing
+            || (!self.cfg.click_through && hovered);
 
         let ppp = ctx.pixels_per_point();
         hit::set_chrome_heights(
@@ -4340,11 +4349,11 @@ mod tests {
 
     #[test]
     fn compact_hysteresis_has_a_dead_band() {
-        // Di dalam pita 2 × 24 pt keputusan tidak berubah.
-        assert!(!compact_for(Some(false), 1000.0, 990.0));
-        assert!(compact_for(Some(false), 1000.0, 970.0));
-        assert!(compact_for(Some(true), 1000.0, 1018.0));
-        assert!(!compact_for(Some(true), 1000.0, 1024.0));
+        // Di dalam pita 2 × 80 pt keputusan tidak berubah.
+        assert!(!compact_for(Some(false), 1000.0, 930.0));
+        assert!(compact_for(Some(false), 1000.0, 900.0));
+        assert!(compact_for(Some(true), 1000.0, 1078.0));
+        assert!(!compact_for(Some(true), 1000.0, 1084.0));
         // Frame pertama: keputusan langsung.
         assert!(compact_for(None, 1000.0, 999.0));
         assert!(!compact_for(None, 1000.0, 1000.0));
@@ -4359,13 +4368,14 @@ mod tests {
         assert_eq!((l, p, n), (1000.0, 1010.0, 0));
         let (l, p, n) = settle_width(l, p, n, 1030.0);
         assert_eq!((l, p, n), (1000.0, 1030.0, 0));
-        // Lebar diam: baru pindah setelah beberapa frame.
-        let (l, p, n) = settle_width(l, p, n, 1030.0);
-        assert_eq!((l, p, n), (1000.0, 1030.0, 1));
-        let (l, p, n) = settle_width(l, p, n, 1030.0);
-        assert_eq!((l, p, n), (1000.0, 1030.0, 2));
-        let (l, _, _) = settle_width(l, p, n, 1030.0);
-        assert_eq!(l, 1030.0);
+        // Lebar diam: baru pindah setelah LAYOUT_SETTLE_FRAMES frame.
+        let mut st = (l, p, n);
+        for _ in 1..LAYOUT_SETTLE_FRAMES {
+            st = settle_width(st.0, st.1, st.2, 1030.0);
+            assert_eq!(st.0, 1000.0, "layout tidak boleh ikut sebelum tenang");
+        }
+        st = settle_width(st.0, st.1, st.2, 1030.0);
+        assert_eq!(st.0, 1030.0);
     }
 
     #[test]
