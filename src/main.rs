@@ -982,6 +982,12 @@ struct App {
     last_panel_w: f32,
     /// Chrome wajib tampil sampai waktu ini setelah lebar terakhir berubah.
     resize_until: Option<Instant>,
+    /// True kalau lebar window baru saja berubah (lihat `resize_until`).
+    resizing: bool,
+    /// Judul header yang sedang tampil plus lebarnya, dibekukan selama resize
+    /// supaya ellipsis tidak menambah/menghapus huruf tiap piksel drag.
+    title_shown: String,
+    title_shown_w: f32,
     /// Keluar diminta dari menu (viewport menu tidak boleh menutup dirinya).
     quit: bool,
     /// WindowLevel dikirim sekali di frame pertama (builder hanya set always-on-top).
@@ -1160,6 +1166,9 @@ impl App {
             footer_compact: None,
             last_panel_w: 0.0,
             resize_until: None,
+            resizing: false,
+            title_shown: String::new(),
+            title_shown_w: 0.0,
             quit: false,
             level_applied: false,
             shown: std::array::from_fn(|_| String::new()),
@@ -2529,9 +2538,21 @@ impl App {
         };
         let artist_w = text_w(ui, &artist_part, 13.0, false);
         let title_avail = (title_max_w - artist_w).max(40.0);
-        let shown_title = clip_text(ui, &title_plain, 13.0, true, title_avail);
+        // Menghitung ulang potongan judul tiap piksel drag membuat huruf
+        // terakhir (dan posisi artis) bergeser-geser di pojok kiri atas.
+        // Selama resize dipakai teks yang sudah ada; baru dipotong ulang kalau
+        // sudah tidak muat atau resize selesai.
+        let shown_title =
+            if self.resizing && self.title_shown_w <= title_avail + 6.0 && !self.title_shown.is_empty()
+            {
+                self.title_shown.clone()
+            } else {
+                clip_text(ui, &title_plain, 13.0, true, title_avail)
+            };
         let title_font = FontId::new(13.0, egui::FontFamily::Name(SEMI.into()));
         let title_w = text_w(ui, &shown_title, 13.0, true);
+        self.title_shown = shown_title.clone();
+        self.title_shown_w = title_w;
         let title_rect = egui::Rect::from_min_size(
             egui::pos2(title_x0, cy - 18.0),
             egui::vec2(title_w + artist_w, 36.0),
@@ -4142,6 +4163,7 @@ impl eframe::App for App {
         }
         self.last_panel_w = panel_w;
         let resizing = self.resize_until.is_some_and(|t| Instant::now() < t);
+        self.resizing = resizing;
         let show_chrome = self.menu.is_some()
             || hit::is_foreground()
             || resizing
