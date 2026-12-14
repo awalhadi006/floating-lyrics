@@ -2608,11 +2608,44 @@ impl App {
         let row2_y = row1_y + 18.0;
         let icons = self.cfg.clear_mode;
         let cx = rect.left() + pad_x;
+
+        // Jendela sempit: chip mode kehilangan teks dan hanya tampil ikon,
+        // supaya grup kiri, transport, dan offset tidak saling tumpang tindih.
+        let labels = ["Biasa", "Karaoke"];
+        let ro_label = "Romanisasi";
+        let ct_label = "Klik tembus";
+        let pk_label = "Per kata";
+        let chip_w = |label: &str| 12.0 + 16.0 + 6.0 + text_w(ui, label, 12.5, true) + 12.0;
+        let ro_full_w = chip_w(ro_label);
+        let ct_full_w = chip_w(ct_label);
+        let pk_full_w = chip_w(pk_label);
+        let offset_label = format!("Offset {:.1} dtk", self.cfg.offset_ms as f32 / 1000.0);
+        let label_w = text_w(ui, &offset_label, 12.0, false);
+        let tb_gap = 4.0;
+        let transport_min = 5.0 * 22.0 + 4.0 * tb_gap;
+        let seg_label_w = labels
+            .iter()
+            .map(|l| text_w(ui, l, 12.5, true) + 28.0)
+            .sum::<f32>()
+            + 8.0;
+        let right_full_w = 2.0 * 52.0 + 2.0 * 6.0 + label_w;
+        let needed_full = seg_label_w
+            + 8.0
+            + ro_full_w
+            + 8.0
+            + ct_full_w
+            + 8.0
+            + pk_full_w
+            + 8.0
+            + transport_min
+            + 8.0
+            + right_full_w;
+        let compact = needed_full > rect.width() - 2.0 * pad_x;
         let mut x = cx;
 
         // Segmented Biasa / Karaoke.
-        let labels = ["Biasa", "Karaoke"];
-        let widths: Vec<f32> = if icons {
+        let seg_icons = compact || icons;
+        let widths: Vec<f32> = if seg_icons {
             vec![38.0; 2]
         } else {
             labels
@@ -2653,7 +2686,7 @@ impl App {
                 painter.rect_filled(r, 7.0, MENU_HOVER);
             }
             let fg = if active { MINT } else { NEXT_FG };
-            if icons {
+            if seg_icons {
                 paint_icon(
                     &painter,
                     egui::Rect::from_center_size(r.center(), egui::vec2(17.0, 17.0)),
@@ -2694,15 +2727,18 @@ impl App {
         x = bx + 8.0;
 
         // Toggle Romanisasi.
-        let ro_label = "Romanisasi";
-        let ro_w = 12.0 + 16.0 + 6.0 + text_w(ui, ro_label, 12.5, true) + 12.0;
+        let ro_w = if compact { 40.0 } else { ro_full_w };
         let ro = egui::Rect::from_min_size(egui::pos2(x, row2_y), egui::vec2(ro_w, 36.0));
         if toggle_chip(
             ui,
             ro,
             "mode-romaji",
-            ro_label,
-            if icons { None } else { Some(Icon::Romaji) },
+            if compact { "" } else { ro_label },
+            if !compact && icons {
+                None
+            } else {
+                Some(Icon::Romaji)
+            },
             self.cfg.romanize,
             "Romanisasi: lirik Jepang/Korea/Tionghoa ditulis dengan huruf Latin",
         ) {
@@ -2711,15 +2747,18 @@ impl App {
         x += ro_w + 8.0;
 
         // Toggle Klik tembus.
-        let ct_label = "Klik tembus";
-        let ct_w = 12.0 + 16.0 + 6.0 + text_w(ui, ct_label, 12.5, true) + 12.0;
+        let ct_w = if compact { 40.0 } else { ct_full_w };
         let ct = egui::Rect::from_min_size(egui::pos2(x, row2_y), egui::vec2(ct_w, 36.0));
         if toggle_chip(
             ui,
             ct,
             "mode-ct",
-            ct_label,
-            if icons { None } else { Some(Icon::Cursor) },
+            if compact { "" } else { ct_label },
+            if !compact && icons {
+                None
+            } else {
+                Some(Icon::Cursor)
+            },
             self.cfg.click_through,
             "Klik tembus: klik di body lirik diteruskan ke aplikasi di bawahnya",
         ) {
@@ -2730,15 +2769,18 @@ impl App {
         x += ct_w + 8.0;
 
         // Toggle "Per kata": aktifkan/matikan sorotan karaoke per kata.
-        let pk_label = "Per kata";
-        let pk_w = 12.0 + 16.0 + 6.0 + text_w(ui, pk_label, 12.5, true) + 12.0;
+        let pk_w = if compact { 40.0 } else { pk_full_w };
         let pk = egui::Rect::from_min_size(egui::pos2(x, row2_y), egui::vec2(pk_w, 36.0));
         if toggle_chip(
             ui,
             pk,
             "mode-pk",
-            pk_label,
-            if icons { None } else { Some(Icon::PerWord) },
+            if compact { "" } else { pk_label },
+            if !compact && icons {
+                None
+            } else {
+                Some(Icon::PerWord)
+            },
             self.cfg.word_karaoke,
             "Sorotan karaoke per kata (hanya aktif bila lirik mendukung)",
         ) {
@@ -2767,10 +2809,15 @@ impl App {
         // Baris kontrol: sejajarkan transport + offset di baris yang sama
         // dengan grup mode/toggle di kiri (dulu baris terpisah → tidak lurus).
         // Tombol transport menyusut adaptif supaya muat menempel kiri offset.
-        let offset_label = format!("Offset {:.1} dtk", self.cfg.offset_ms as f32 / 1000.0);
-        let label_w = text_w(ui, &offset_label, 12.0, false);
-        let ob_w = 52.0;
+        let ob_w = if compact { 40.0 } else { 52.0 };
         let ob_h = 36.0;
+        // Label offset dipendekkan saat sempit; nilainya tetap terbaca.
+        let shown_label = if compact {
+            format!("{:.1} dtk", self.cfg.offset_ms as f32 / 1000.0)
+        } else {
+            offset_label
+        };
+        let label_w = text_w(ui, &shown_label, 12.0, false);
         let right_total = 2.0 * ob_w + 2.0 * 6.0 + label_w;
         let right_x = (rect.right() - pad_x - right_total).max(cx);
 
@@ -2792,7 +2839,6 @@ impl App {
             ("forward", Icon::Forward, Command::Forward10, "Maju"),
             ("next", Icon::Next, Command::Next, "Lagu berikutnya"),
         ];
-        let tb_gap = 4.0;
         let tb_avail = (right_x - 10.0 - left_right).max(0.0);
         let tb_w = ((tb_avail - 4.0 * tb_gap) / 5.0).clamp(18.0, 34.0);
         let mut tx = left_right + 8.0;
@@ -2819,7 +2865,7 @@ impl App {
         painter.text(
             label_center,
             Align2::CENTER_CENTER,
-            &offset_label,
+            &shown_label,
             FontId::new(12.0, egui::FontFamily::Name(SEMI.into())),
             DIM,
         );
