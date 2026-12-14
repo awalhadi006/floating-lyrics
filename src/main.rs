@@ -1100,9 +1100,10 @@ impl App {
         let (search_tx, search_rx) = mpsc::channel();
         let source = Arc::new(ArcSwap::from_pointee(cfg.source_app.clone()));
         let sessions = Arc::new(ArcSwap::from_pointee(Vec::new()));
-        // Kunci awal = config saat startup: auto-fit hanya saat mode/font
-        // berubah setelah ini, bukan menimpa tinggi yang user simpan.
-        let fit_key = Some((cfg.karaoke, cfg.lines_shown, cfg.font_size as i32));
+        // Kunci auto-fit kosong saat startup: frame pertama langsung
+        // menyesuaikan tinggi ke mode tersimpan (karaoke = pendek), bukan
+        // menimpa mode dengan tinggi sisa sesi sebelumnya.
+        let fit_key = None;
         media::spawn(
             snap_tx,
             cmd_rx,
@@ -4061,7 +4062,7 @@ impl eframe::App for App {
             // Lebar window tidak diubah; hanya tinggi yang disesuaikan.
             let w = ctx
                 .input(|i| i.viewport().inner_rect)
-                .map_or(720.0, |r| r.width());
+                .map_or(self.cfg.width, |r| r.width());
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
                 w,
                 want.clamp(120.0, mon_h * 0.8),
