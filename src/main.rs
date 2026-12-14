@@ -625,36 +625,17 @@ fn panel_scale(area_h: f32) -> f32 {
     (area_h / 290.0).clamp(0.72, 1.0)
 }
 
-/// Jeda ambang footer (pt). Label hanya kembali kalau ada ruang lebih 80 pt,
-/// sehingga layout tidak berkedip saat lebar window di-drag di sekitar ambang.
+/// Jeda ambang footer (pt). Saat menyempit chip langsung ke ikon supaya tidak
+/// tumpang tindih; label baru kembali kalau ada ruang lebih 80 pt, sehingga
+/// drag bolak-balik di sekitar ambang tidak membuat chip berkedip.
 const FOOTER_HYSTERESIS: f32 = 80.0;
 
-/// Pilih tampilan footer (label vs ikon) dengan histeresis. Tanpa ini, drag
-/// lebar sedikit di sekitar ambang membuat chip membesar-mengecil tiap frame.
+/// Pilih tampilan footer (label vs ikon). Responsif saat drag: menyempit
+/// langsung ke ikon, membesar mengembalikan label begitu ruangnya cukup.
 fn compact_for(prev: Option<bool>, needed: f32, avail: f32) -> bool {
     match prev {
         Some(true) => needed > avail - FOOTER_HYSTERESIS,
-        Some(false) => needed > avail + FOOTER_HYSTERESIS,
-        None => needed > avail,
-    }
-}
-
-/// Frame tenang sebelum layout footer boleh ikut lebar baru (~0,5 dtk @30fps).
-const LAYOUT_SETTLE_FRAMES: u8 = 15;
-
-/// Lebar untuk layout footer. Saat window di-drag lebar berubah tiap frame;
-/// layout dibekukan sampai lebarnya diam beberapa frame supaya chip dan
-/// tombol transport tidak dihitung ulang tiap piksel.
-fn settle_width(layout: f32, probe: f32, probe_n: u8, live: f32) -> (f32, f32, u8) {
-    if layout <= 0.0 {
-        return (live, live, 0);
-    }
-    if (live - probe).abs() < 0.5 {
-        let n = probe_n.saturating_add(1);
-        let layout = if n >= LAYOUT_SETTLE_FRAMES { live } else { layout };
-        (layout, probe, n)
-    } else {
-        (layout, live, 0)
+        _ => needed > avail,
     }
 }
 
@@ -985,12 +966,6 @@ struct App {
     fit_key: Option<(bool, u8, i32)>,
     /// Tampilan footer terakhir (true = ikon saja), untuk histeresis lebar.
     footer_compact: Option<bool>,
-    /// Lebar yang dipakai untuk keputusan layout footer; hanya ikut lebar
-    /// window setelah drag berhenti beberapa frame.
-    layout_w: f32,
-    /// Lebar window frame lalu dan berapa frame lamanya tidak berubah.
-    probe_w: f32,
-    probe_n: u8,
     /// Lebar panel frame lalu, untuk tahu window sedang di-resize.
     last_panel_w: f32,
     /// Keluar diminta dari menu (viewport menu tidak boleh menutup dirinya).
@@ -1169,9 +1144,6 @@ impl App {
             menu_h: 480.0,
             fit_key,
             footer_compact: None,
-            layout_w: 0.0,
-            probe_w: 0.0,
-            probe_n: 0,
             last_panel_w: 0.0,
             quit: false,
             level_applied: false,
@@ -2602,15 +2574,6 @@ impl App {
         }
     }
 
-    /// Lebar layout footer yang sudah tenang; lihat [`settle_width`].
-    fn stable_layout_width(&mut self, live: f32) -> f32 {
-        let (layout, probe, n) = settle_width(self.layout_w, self.probe_w, self.probe_n, live);
-        self.layout_w = layout;
-        self.probe_w = probe;
-        self.probe_n = n;
-        layout
-    }
-
     fn footer_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: egui::Rect) {
         // Mockup rev2: garis atas, bar progres + waktu, lalu baris kedua
         // dengan mode/toggle di kiri dan offset di kanan.
@@ -2626,7 +2589,6 @@ impl App {
             border,
         );
         let pad_x = 16.0;
-        let lay_w = self.stable_layout_width(rect.width());
         let row1_y = rect.top() + 14.0;
 
         // Baris pertama: waktu | progres | waktu (satu baris).
@@ -2703,15 +2665,11 @@ impl App {
             + transport_min
             + 8.0
             + right_full_w;
-        let live_avail = rect.width() - 2.0 * pad_x;
-        let settled = (rect.width() - lay_w).abs() < 0.5;
-        let compact = if settled {
-            compact_for(self.footer_compact, needed_full, live_avail)
-        } else {
-            // Saat drag label hanya boleh dilepas, tidak dikembalikan: tidak
-            // ada kedip bolak-balik sampai lebar window berhenti berubah.
-            self.footer_compact.unwrap_or(false) || needed_full > live_avail
-        };
+        let compact = compact_for(
+            self.footer_compact,
+            needed_full,
+            rect.width() - 2.0 * pad_x,
+        );
         self.footer_compact = Some(compact);
         let mut x = cx;
 
@@ -4291,12 +4249,17 @@ impl eframe::App for App {
 
         // Hover dipantau dari kursor OS, jadi tetap butuh repaint walau musik
         // diam. 30 fps cukup untuk lirik/karaoke; saat jeda dan chrome
-        // tersembunyi turun ke 10 fps supaya overlay diam hemat CPU.
+        // tersembunyi turun ke 10 fps supaya overlay diam hemat CPU. Saat
+        // window di-resize, minta frame secepat mungkin: kalau konten cuma
+        // ikut 30 fps sementara tepi window bergerak mulus, tombol yang
+        // menempel tepi terlihat berkedip/tersendat.
         let chrome_animating = chrome > 0.0 && chrome < 1.0;
         let fade_running = self.cfg.hide_paused
             && !self.snap.playing
             && self.last_playing.elapsed() < Duration::from_millis(2_000);
-        let wait = if self.snap.playing
+        let wait = if resizing {
+            0
+        } else if self.snap.playing
             || show_chrome
             || chrome_animating
             || fade_running
@@ -4349,33 +4312,13 @@ mod tests {
 
     #[test]
     fn compact_hysteresis_has_a_dead_band() {
-        // Di dalam pita 2 × 80 pt keputusan tidak berubah.
-        assert!(!compact_for(Some(false), 1000.0, 930.0));
-        assert!(compact_for(Some(false), 1000.0, 900.0));
-        assert!(compact_for(Some(true), 1000.0, 1078.0));
-        assert!(!compact_for(Some(true), 1000.0, 1084.0));
-        // Frame pertama: keputusan langsung.
+        // Menyempit: langsung ke ikon begitu tidak muat.
         assert!(compact_for(None, 1000.0, 999.0));
         assert!(!compact_for(None, 1000.0, 1000.0));
-    }
-
-    #[test]
-    fn layout_width_waits_until_width_settles() {
-        // Frame pertama langsung memakai lebar window.
-        assert_eq!(settle_width(0.0, 0.0, 0, 1000.0), (1000.0, 1000.0, 0));
-        // Selama drag, layout tetap di lebar lama.
-        let (l, p, n) = settle_width(1000.0, 1000.0, 0, 1010.0);
-        assert_eq!((l, p, n), (1000.0, 1010.0, 0));
-        let (l, p, n) = settle_width(l, p, n, 1030.0);
-        assert_eq!((l, p, n), (1000.0, 1030.0, 0));
-        // Lebar diam: baru pindah setelah LAYOUT_SETTLE_FRAMES frame.
-        let mut st = (l, p, n);
-        for _ in 1..LAYOUT_SETTLE_FRAMES {
-            st = settle_width(st.0, st.1, st.2, 1030.0);
-            assert_eq!(st.0, 1000.0, "layout tidak boleh ikut sebelum tenang");
-        }
-        st = settle_width(st.0, st.1, st.2, 1030.0);
-        assert_eq!(st.0, 1030.0);
+        assert!(compact_for(Some(false), 1000.0, 999.0));
+        // Membesar: label baru kembali kalau ada ruang lebih 80 pt.
+        assert!(compact_for(Some(true), 1000.0, 1079.0));
+        assert!(!compact_for(Some(true), 1000.0, 1080.0));
     }
 
     #[test]
