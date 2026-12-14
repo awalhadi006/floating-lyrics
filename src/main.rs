@@ -625,6 +625,20 @@ fn panel_scale(area_h: f32) -> f32 {
     (area_h / 290.0).clamp(0.72, 1.0)
 }
 
+/// Jeda ambang footer (pt). Label hanya kembali kalau ada ruang lebih 24 pt,
+/// sehingga layout tidak berkedip saat lebar window di-drag di sekitar ambang.
+const FOOTER_HYSTERESIS: f32 = 24.0;
+
+/// Pilih tampilan footer (label vs ikon) dengan histeresis. Tanpa ini, drag
+/// lebar sedikit di sekitar ambang membuat chip membesar-mengecil tiap frame.
+fn compact_for(prev: Option<bool>, needed: f32, avail: f32) -> bool {
+    match prev {
+        Some(true) => needed > avail - FOOTER_HYSTERESIS,
+        Some(false) => needed > avail + FOOTER_HYSTERESIS,
+        None => needed > avail,
+    }
+}
+
 fn fade(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * a.clamp(0.0, 1.0)) as u8)
 }
@@ -950,6 +964,8 @@ struct App {
     menu_h: f32,
     /// Status mode/font saat terakhir auto-fit tinggi window.
     fit_key: Option<(bool, u8, i32)>,
+    /// Tampilan footer terakhir (true = ikon saja), untuk histeresis lebar.
+    footer_compact: Option<bool>,
     /// Keluar diminta dari menu (viewport menu tidak boleh menutup dirinya).
     quit: bool,
     /// WindowLevel dikirim sekali di frame pertama (builder hanya set always-on-top).
@@ -1125,6 +1141,7 @@ impl App {
             menu_closed_at: None,
             menu_h: 480.0,
             fit_key,
+            footer_compact: None,
             quit: false,
             level_applied: false,
             shown: std::array::from_fn(|_| String::new()),
@@ -2641,7 +2658,12 @@ impl App {
             + transport_min
             + 8.0
             + right_full_w;
-        let compact = needed_full > rect.width() - 2.0 * pad_x;
+        let compact = compact_for(
+            self.footer_compact,
+            needed_full,
+            rect.width() - 2.0 * pad_x,
+        );
+        self.footer_compact = Some(compact);
         let mut x = cx;
 
         // Segmented Biasa / Karaoke.
@@ -4266,6 +4288,18 @@ mod tests {
             .collect();
         assert_eq!(join_lines(&tokens, &[1, 3]), vec!["a", "bc", "de"]);
         assert_eq!(join_lines(&tokens, &[]), vec!["abcde"]);
+    }
+
+    #[test]
+    fn compact_hysteresis_has_a_dead_band() {
+        // Di dalam pita 2 × 24 pt keputusan tidak berubah.
+        assert!(!compact_for(Some(false), 1000.0, 990.0));
+        assert!(compact_for(Some(false), 1000.0, 970.0));
+        assert!(compact_for(Some(true), 1000.0, 1018.0));
+        assert!(!compact_for(Some(true), 1000.0, 1024.0));
+        // Frame pertama: keputusan langsung.
+        assert!(compact_for(None, 1000.0, 999.0));
+        assert!(!compact_for(None, 1000.0, 1000.0));
     }
 
     #[test]
