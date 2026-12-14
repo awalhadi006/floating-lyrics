@@ -480,6 +480,7 @@ fn transport_btn(ui: &mut egui::Ui, rect: egui::Rect, id: &str, icon: Icon, tip:
 }
 
 /// Toggle chip 36 pt ala mockup: latar #232733, aktif mint 14% + teks mint.
+#[allow(clippy::too_many_arguments)]
 fn toggle_chip(
     ui: &mut egui::Ui,
     rect: egui::Rect,
@@ -488,6 +489,8 @@ fn toggle_chip(
     icon: Option<Icon>,
     active: bool,
     tip: &str,
+    t: f32,
+    icon_alpha: f32,
 ) -> bool {
     let resp = ui.interact(rect, ui.scope_id().with(id), egui::Sense::click());
     let bg = if active {
@@ -507,25 +510,30 @@ fn toggle_chip(
     let iw = if icon.is_some() && !label.is_empty() { 22.0 } else { 0.0 };
     let mut x = rect.center().x - (tw + iw) * 0.5;
     if let Some(icon) = icon {
-        let ix = if label.is_empty() { rect.center().x } else { x + 8.0 };
+        // t = 0: ikon di kiri label. t = 1: ikon sendiri di tengah chip.
+        let ix0 = if label.is_empty() { rect.center().x } else { x + 8.0 };
+        let ix = lerp(ix0, rect.center().x, t);
         paint_icon(
             painter,
-            egui::Rect::from_center_size(
-                egui::pos2(ix, rect.center().y),
-                egui::vec2(16.0, 16.0),
-            ),
+            egui::Rect::from_center_size(egui::pos2(ix, rect.center().y), egui::vec2(16.0, 16.0)),
             icon,
-            fg,
+            fade(fg, icon_alpha),
         );
-        x += iw;
+        x += iw * (1.0 - t);
     }
-    if !label.is_empty() {
+    if !label.is_empty() && t < 0.99 {
         let font = if active {
             FontId::new(12.5, egui::FontFamily::Name(BOLD.into()))
         } else {
             FontId::new(12.5, egui::FontFamily::Name(SEMI.into()))
         };
-        painter.text(egui::pos2(x, rect.center().y), Align2::LEFT_CENTER, label, font, fg);
+        painter.text(
+            egui::pos2(x, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            font,
+            fade(fg, 1.0 - t),
+        );
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip)
@@ -641,6 +649,10 @@ fn compact_for(prev: Option<bool>, needed: f32, avail: f32) -> bool {
 
 fn fade(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * a.clamp(0.0, 1.0)) as u8)
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t.clamp(0.0, 1.0)
 }
 
 /// Ikon kaca pembesar dengan tanda silang di dalamnya, diskalakan bebas.
@@ -968,6 +980,8 @@ struct App {
     footer_compact: Option<bool>,
     /// Lebar panel frame lalu, untuk tahu window sedang di-resize.
     last_panel_w: f32,
+    /// Chrome wajib tampil sampai waktu ini setelah lebar terakhir berubah.
+    resize_until: Option<Instant>,
     /// Keluar diminta dari menu (viewport menu tidak boleh menutup dirinya).
     quit: bool,
     /// WindowLevel dikirim sekali di frame pertama (builder hanya set always-on-top).
@@ -1145,6 +1159,7 @@ impl App {
             fit_key,
             footer_compact: None,
             last_panel_w: 0.0,
+            resize_until: None,
             quit: false,
             level_applied: false,
             shown: std::array::from_fn(|_| String::new()),
@@ -2671,16 +2686,19 @@ impl App {
             rect.width() - 2.0 * pad_x,
         );
         self.footer_compact = Some(compact);
+        // Transisi halus: chip menyusut sambil label memudar, bukan melompat
+        // dalam satu frame. Tanpa ini seluruh baris tombol "berkedip" saat
+        // mode label<->ikon berganti.
+        let t = ctx.animate_bool_with_time(egui::Id::unique("footer-compact"), compact, 0.18);
         let mut x = cx;
 
         // Segmented Biasa / Karaoke.
-        let seg_icons = compact || icons;
-        let widths: Vec<f32> = if seg_icons {
+        let widths: Vec<f32> = if icons {
             vec![38.0; 2]
         } else {
             labels
                 .iter()
-                .map(|l| text_w(ui, l, 12.5, true) + 28.0)
+                .map(|l| lerp(text_w(ui, l, 12.5, true) + 28.0, 38.0, t))
                 .collect()
         };
         let seg_h = 34.0;
@@ -2716,15 +2734,12 @@ impl App {
                 painter.rect_filled(r, 7.0, MENU_HOVER);
             }
             let fg = if active { MINT } else { NEXT_FG };
-            if seg_icons {
+            let icon = if i == 0 { Icon::Lines } else { Icon::Karaoke };
+            if icons {
                 paint_icon(
                     &painter,
                     egui::Rect::from_center_size(r.center(), egui::vec2(17.0, 17.0)),
-                    if i == 0 {
-                        Icon::Lines
-                    } else {
-                        Icon::Karaoke
-                    },
+                    icon,
                     fg,
                 );
             } else {
@@ -2737,8 +2752,16 @@ impl App {
                     } else {
                         FontId::new(12.5, egui::FontFamily::Name(SEMI.into()))
                     },
-                    fg,
+                    fade(fg, 1.0 - t),
                 );
+                if t > 0.01 {
+                    paint_icon(
+                        &painter,
+                        egui::Rect::from_center_size(r.center(), egui::vec2(17.0, 17.0)),
+                        icon,
+                        fade(fg, t),
+                    );
+                }
             }
             if resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2757,40 +2780,36 @@ impl App {
         x = bx + 8.0;
 
         // Toggle Romanisasi.
-        let ro_w = if compact { 40.0 } else { ro_full_w };
+        let ro_w = lerp(ro_full_w, 40.0, t);
         let ro = egui::Rect::from_min_size(egui::pos2(x, row2_y), egui::vec2(ro_w, 36.0));
         if toggle_chip(
             ui,
             ro,
             "mode-romaji",
-            if compact { "" } else { ro_label },
-            if !compact && icons {
-                None
-            } else {
-                Some(Icon::Romaji)
-            },
+            ro_label,
+            Some(Icon::Romaji),
             self.cfg.romanize,
             "Romanisasi: lirik Jepang/Korea/Tionghoa ditulis dengan huruf Latin",
+            t,
+            if icons { t } else { 1.0 },
         ) {
             self.set_romanize(ctx, !self.cfg.romanize);
         }
         x += ro_w + 8.0;
 
         // Toggle Klik tembus.
-        let ct_w = if compact { 40.0 } else { ct_full_w };
+        let ct_w = lerp(ct_full_w, 40.0, t);
         let ct = egui::Rect::from_min_size(egui::pos2(x, row2_y), egui::vec2(ct_w, 36.0));
         if toggle_chip(
             ui,
             ct,
             "mode-ct",
-            if compact { "" } else { ct_label },
-            if !compact && icons {
-                None
-            } else {
-                Some(Icon::Cursor)
-            },
+            ct_label,
+            Some(Icon::Cursor),
             self.cfg.click_through,
             "Klik tembus: klik di body lirik diteruskan ke aplikasi di bawahnya",
+            t,
+            if icons { t } else { 1.0 },
         ) {
             self.cfg.click_through = !self.cfg.click_through;
             hit::set_passthrough(self.cfg.click_through);
@@ -2799,20 +2818,18 @@ impl App {
         x += ct_w + 8.0;
 
         // Toggle "Per kata": aktifkan/matikan sorotan karaoke per kata.
-        let pk_w = if compact { 40.0 } else { pk_full_w };
+        let pk_w = lerp(pk_full_w, 40.0, t);
         let pk = egui::Rect::from_min_size(egui::pos2(x, row2_y), egui::vec2(pk_w, 36.0));
         if toggle_chip(
             ui,
             pk,
             "mode-pk",
-            if compact { "" } else { pk_label },
-            if !compact && icons {
-                None
-            } else {
-                Some(Icon::PerWord)
-            },
+            pk_label,
+            Some(Icon::PerWord),
             self.cfg.word_karaoke,
             "Sorotan karaoke per kata (hanya aktif bila lirik mendukung)",
+            t,
+            if icons { t } else { 1.0 },
         ) {
             if self.cfg.word_karaoke {
                 self.cfg.word_karaoke = false;
@@ -2838,16 +2855,15 @@ impl App {
 
         // Baris kontrol: sejajarkan transport + offset di baris yang sama
         // dengan grup mode/toggle di kiri (dulu baris terpisah → tidak lurus).
-        // Tombol transport menyusut adaptif supaya muat menempel kiri offset.
-        let ob_w = if compact { 40.0 } else { 52.0 };
+        let ob_w = lerp(52.0, 40.0, t);
         let ob_h = 36.0;
         // Label offset dipendekkan saat sempit; nilainya tetap terbaca.
-        let shown_label = if compact {
-            format!("{:.1} dtk", self.cfg.offset_ms as f32 / 1000.0)
-        } else {
-            offset_label
-        };
-        let label_w = text_w(ui, &shown_label, 12.0, false);
+        let short_label = format!("{:.1} dtk", self.cfg.offset_ms as f32 / 1000.0);
+        let label_w = lerp(
+            text_w(ui, &offset_label, 12.0, false),
+            text_w(ui, &short_label, 12.0, false),
+            t,
+        );
         let right_total = 2.0 * ob_w + 2.0 * 6.0 + label_w;
         let right_x = (rect.right() - pad_x - right_total).max(cx);
 
@@ -2869,9 +2885,9 @@ impl App {
             ("forward", Icon::Forward, Command::Forward10, "Maju"),
             ("next", Icon::Next, Command::Next, "Lagu berikutnya"),
         ];
-        // Lebar tombol tetap per mode: tidak melar/menyusut saat window
-        // di-drag, jadi ikon transport tidak bergerak-gerak.
-        let tb_w = if compact { TB_W_COMPACT } else { TB_W_FULL };
+        // Lebar tombol ikut transisi mode supaya tidak melompat 6 px
+        // sekaligus, tapi tetap tidak dihitung dari lebar window.
+        let tb_w = lerp(TB_W_FULL, TB_W_COMPACT, t);
         let mut tx = left_right + 8.0;
         for (id, icon, cmd, tip) in cmds {
             let r = egui::Rect::from_min_size(egui::pos2(tx, row2_y), egui::vec2(tb_w, ob_h));
@@ -2896,10 +2912,19 @@ impl App {
         painter.text(
             label_center,
             Align2::CENTER_CENTER,
-            &shown_label,
+            &offset_label,
             FontId::new(12.0, egui::FontFamily::Name(SEMI.into())),
-            DIM,
+            fade(DIM, 1.0 - t),
         );
+        if t > 0.01 {
+            painter.text(
+                label_center,
+                Align2::CENTER_CENTER,
+                &short_label,
+                FontId::new(12.0, egui::FontFamily::Name(SEMI.into())),
+                fade(DIM, t),
+            );
+        }
         if offset_btn(ui, plus, "+0,5", "Geser lirik 0,5 detik lebih telat") {
             self.bump_offset(500);
         }
@@ -4104,9 +4129,19 @@ impl eframe::App for App {
         let hovered = hit::cursor_over_window();
         // Saat window di-resize, lebar berubah tiap frame. Jangan sampai chrome
         // sempat fade-out gara-gara status foreground yang berkedip.
+        //
+        // Perubahan lebar tidak datang tiap frame (event WM_SIZE bergerombol,
+        // mouse bisa berhenti sesaat). Kalau "sedang resize" hanya berarti
+        // "lebar berubah di frame ini", satu frame diam langsung mematikan
+        // chrome: seluruh tombol berkedip dan tiap toggle passthrough memanggil
+        // SetWindowPos(FRAMECHANGED) yang mem-flash window. Jadi resize dianggap
+        // masih berlangsung 0,4 dtk setelah lebar terakhir berubah.
         let panel_w = ui.max_rect().width();
-        let resizing = self.last_panel_w > 0.0 && (panel_w - self.last_panel_w).abs() > 0.5;
+        if self.last_panel_w > 0.0 && (panel_w - self.last_panel_w).abs() > 0.5 {
+            self.resize_until = Some(Instant::now() + Duration::from_millis(400));
+        }
         self.last_panel_w = panel_w;
+        let resizing = self.resize_until.is_some_and(|t| Instant::now() < t);
         let show_chrome = self.menu.is_some()
             || hit::is_foreground()
             || resizing
@@ -4258,7 +4293,7 @@ impl eframe::App for App {
             && !self.snap.playing
             && self.last_playing.elapsed() < Duration::from_millis(2_000);
         let wait = if resizing {
-            0
+            16
         } else if self.snap.playing
             || show_chrome
             || chrome_animating
