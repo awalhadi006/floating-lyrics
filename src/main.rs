@@ -3352,7 +3352,12 @@ impl App {
             sizes[k] * 1.32 * self.wrap[k].lines.len().max(1) as f32
         });
         let total: f32 = heights.iter().sum::<f32>() + gap * (slots.len() as f32 - 1.0);
-        let mut y = rect.center().y - total * 0.5 + self.scroll_y;
+        // Pusatkan di area lirik (antara header & footer), bukan di seluruh
+        // window: HEADER_H lebih pendek dari FOOTER_H, jadi kalau dipusatkan
+        // ke window, lirik turun dan nyaris menyentuh garis footer.
+        let area_top = rect.top() + HEADER_H * chrome;
+        let area_bottom = rect.bottom() - FOOTER_H * chrome;
+        let mut y = (area_top + area_bottom) * 0.5 - total * 0.5 + self.scroll_y;
         let lyrics_clip = egui::Rect::from_min_max(
             egui::pos2(rect.left(), rect.top() + HEADER_H * chrome),
             egui::pos2(rect.right(), rect.bottom() - FOOTER_H * chrome),
