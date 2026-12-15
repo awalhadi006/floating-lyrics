@@ -984,10 +984,6 @@ struct App {
     resize_until: Option<Instant>,
     /// True kalau lebar window baru saja berubah (lihat `resize_until`).
     resizing: bool,
-    /// Judul header yang sedang tampil plus lebarnya, dibekukan selama resize
-    /// supaya ellipsis tidak menambah/menghapus huruf tiap piksel drag.
-    title_shown: String,
-    title_shown_w: f32,
     /// Lebar yang dipakai untuk membungkus lirik, dibekukan selama resize.
     wrap_w: f32,
     /// Keluar diminta dari menu (viewport menu tidak boleh menutup dirinya).
@@ -1169,8 +1165,6 @@ impl App {
             last_panel_w: 0.0,
             resize_until: None,
             resizing: false,
-            title_shown: String::new(),
-            title_shown_w: 0.0,
             wrap_w: 0.0,
             quit: false,
             level_applied: false,
@@ -2543,38 +2537,55 @@ impl App {
         let title_avail = (title_max_w - artist_w).max(40.0);
         // Menghitung ulang potongan judul tiap piksel drag membuat huruf
         // terakhir (dan posisi artis) bergeser-geser di pojok kiri atas.
-        // Selama resize dipakai teks yang sudah ada; baru dipotong ulang kalau
-        // sudah tidak muat atau resize selesai.
-        let shown_title =
-            if self.resizing && self.title_shown_w <= title_avail + 6.0 && !self.title_shown.is_empty()
-            {
-                self.title_shown.clone()
-            } else {
-                clip_text(ui, &title_plain, 13.0, true, title_avail)
-            };
+        // Selama resize judul digambar utuh lalu dipangkas clip rect, jadi
+        // tidak ada huruf yang berubah/berkedip; baru dipotong ulang (dengan
+        // elipsis) setelah resize selesai.
+        let full_title_w = text_w(ui, &title_plain, 13.0, true);
+        let shown_title = if self.resizing {
+            title_plain.clone()
+        } else {
+            clip_text(ui, &title_plain, 13.0, true, title_avail)
+        };
         let title_font = FontId::new(13.0, egui::FontFamily::Name(SEMI.into()));
-        let title_w = text_w(ui, &shown_title, 13.0, true);
-        self.title_shown = shown_title.clone();
-        self.title_shown_w = title_w;
-        let title_rect = egui::Rect::from_min_size(
-            egui::pos2(title_x0, cy - 18.0),
-            egui::vec2(title_w + artist_w, 36.0),
-        );
+        let title_w = if self.resizing {
+            full_title_w
+        } else {
+            text_w(ui, &shown_title, 13.0, true)
+        };
+        let title_span = if self.resizing {
+            title_w.min(title_avail)
+        } else {
+            title_w + artist_w
+        };
         let title_resp = ui.allocate_exact_size(
-            egui::vec2(title_w + artist_w, 36.0),
+            egui::vec2(title_span, 36.0),
             egui::Sense::click_and_drag(),
         );
         self.drag_window(ctx, &title_resp.1);
         let at = egui::pos2(title_x0, cy);
-        painter.text(at, Align2::LEFT_CENTER, &shown_title, title_font.clone(), FG);
-        if !artist.is_empty() {
-            painter.text(
-                at + egui::vec2(title_w, 0.0),
-                Align2::LEFT_CENTER,
-                &artist_part,
-                FontId::proportional(13.0),
-                DIM,
+        if self.resizing {
+            let clip = egui::Rect::from_min_max(
+                egui::pos2(title_x0, cy - 20.0),
+                egui::pos2(title_x0 + title_avail, cy + 20.0),
             );
+            painter.with_clip_rect(clip).text(
+                at,
+                Align2::LEFT_CENTER,
+                &shown_title,
+                title_font.clone(),
+                FG,
+            );
+        } else {
+            painter.text(at, Align2::LEFT_CENTER, &shown_title, title_font.clone(), FG);
+            if !artist.is_empty() {
+                painter.text(
+                    at + egui::vec2(title_w, 0.0),
+                    Align2::LEFT_CENTER,
+                    &artist_part,
+                    FontId::proportional(13.0),
+                    DIM,
+                );
+            }
         }
         painter.text(
             egui::pos2(status_x, cy),
@@ -4232,6 +4243,13 @@ impl eframe::App for App {
 
         if !self.hidden {
             let panel_rect = ui.max_rect();
+            // Selama tepi benar-benar di-drag, isi tidak digambar dulu. Windows
+            // meregangkan frame terakhir ke ukuran baru sampai frame berikutnya
+            // tampil; teks/tombol yang ikut teregang terlihat kedut (posisi
+            // tombol kanan bisa meleset belasan piksel tiap frame). Panel polos
+            // tidak terlihat berubah saat diregangkan, jadi hilangkan isinya
+            // hanya selama tombol tepi ditahan; setelah lepas semuanya kembali.
+            let dragging_edge = hit::resize_active();
             let bg_op = self.cfg.bg_opacity.clamp(0.1, 1.0);
             let alpha = (chrome * bg_op * 255.0).max(0.0) as u8;
             let painter = ui.painter();
@@ -4245,20 +4263,22 @@ impl eframe::App for App {
                     alpha,
                 ),
             );
-            painter.rect_stroke(
-                panel_rect,
-                16.0,
-                egui::Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(
-                        PANEL_LINE.r(),
-                        PANEL_LINE.g(),
-                        PANEL_LINE.b(),
-                        (chrome * bg_op.max(0.2) * 255.0) as u8,
+            if !dragging_edge {
+                painter.rect_stroke(
+                    panel_rect,
+                    16.0,
+                    egui::Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(
+                            PANEL_LINE.r(),
+                            PANEL_LINE.g(),
+                            PANEL_LINE.b(),
+                            (chrome * bg_op.max(0.2) * 255.0) as u8,
+                        ),
                     ),
-                ),
-                egui::StrokeKind::Inside,
-            );
+                    egui::StrokeKind::Inside,
+                );
+            }
 
             // Geser window dari area kosong mana pun (lirik, sela, footer),
             // bukan cuma judul. Tombol tetap menang karena didaftarkan setelah
@@ -4281,21 +4301,25 @@ impl eframe::App for App {
             } else {
                 1.0
             };
-            if idle_fade > 0.01 {
+            // Selama tepi benar-benar di-drag, isi tidak digambar dulu (lihat
+            // `dragging_edge` di atas).
+            if idle_fade > 0.01 && !dragging_edge {
                 self.lyrics_ui(ui, panel_rect, chrome, idle_fade);
             }
-            ui.scope(|ui| {
-                ui.set_clip_rect(panel_rect);
-                ui.set_opacity(chrome);
-                self.chrome_ui(ui, &ctx, panel_rect);
-            });
+            if !dragging_edge {
+                ui.scope(|ui| {
+                    ui.set_clip_rect(panel_rect);
+                    ui.set_opacity(chrome);
+                    self.chrome_ui(ui, &ctx, panel_rect);
+                });
+            }
             self.context_menu(&ctx);
         }
         self.search_window(&ctx);
         self.sync_window(&ctx);
 
         // Toast singkat (offset berubah, lirik manual dipakai, info per-kata).
-        if let Some((msg, t, dur)) = self.toast.clone() {
+        if let Some((msg, t, dur)) = self.toast.clone().filter(|_| !hit::resize_active()) {
             let age = t.elapsed().as_secs_f32();
             if age > dur {
                 self.toast = None;
