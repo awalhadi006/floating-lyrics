@@ -4243,13 +4243,6 @@ impl eframe::App for App {
 
         if !self.hidden {
             let panel_rect = ui.max_rect();
-            // Selama tepi benar-benar di-drag, isi tidak digambar dulu. Windows
-            // meregangkan frame terakhir ke ukuran baru sampai frame berikutnya
-            // tampil; teks/tombol yang ikut teregang terlihat kedut (posisi
-            // tombol kanan bisa meleset belasan piksel tiap frame). Panel polos
-            // tidak terlihat berubah saat diregangkan, jadi hilangkan isinya
-            // hanya selama tombol tepi ditahan; setelah lepas semuanya kembali.
-            let dragging_edge = hit::resize_active();
             let bg_op = self.cfg.bg_opacity.clamp(0.1, 1.0);
             let alpha = (chrome * bg_op * 255.0).max(0.0) as u8;
             let painter = ui.painter();
@@ -4263,22 +4256,20 @@ impl eframe::App for App {
                     alpha,
                 ),
             );
-            if !dragging_edge {
-                painter.rect_stroke(
-                    panel_rect,
-                    16.0,
-                    egui::Stroke::new(
-                        1.0,
-                        Color32::from_rgba_unmultiplied(
-                            PANEL_LINE.r(),
-                            PANEL_LINE.g(),
-                            PANEL_LINE.b(),
-                            (chrome * bg_op.max(0.2) * 255.0) as u8,
-                        ),
+            painter.rect_stroke(
+                panel_rect,
+                16.0,
+                egui::Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(
+                        PANEL_LINE.r(),
+                        PANEL_LINE.g(),
+                        PANEL_LINE.b(),
+                        (chrome * bg_op.max(0.2) * 255.0) as u8,
                     ),
-                    egui::StrokeKind::Inside,
-                );
-            }
+                ),
+                egui::StrokeKind::Inside,
+            );
 
             // Geser window dari area kosong mana pun (lirik, sela, footer),
             // bukan cuma judul. Tombol tetap menang karena didaftarkan setelah
@@ -4301,25 +4292,21 @@ impl eframe::App for App {
             } else {
                 1.0
             };
-            // Selama tepi benar-benar di-drag, isi tidak digambar dulu (lihat
-            // `dragging_edge` di atas).
-            if idle_fade > 0.01 && !dragging_edge {
+            if idle_fade > 0.01 {
                 self.lyrics_ui(ui, panel_rect, chrome, idle_fade);
             }
-            if !dragging_edge {
-                ui.scope(|ui| {
-                    ui.set_clip_rect(panel_rect);
-                    ui.set_opacity(chrome);
-                    self.chrome_ui(ui, &ctx, panel_rect);
-                });
-            }
+            ui.scope(|ui| {
+                ui.set_clip_rect(panel_rect);
+                ui.set_opacity(chrome);
+                self.chrome_ui(ui, &ctx, panel_rect);
+            });
             self.context_menu(&ctx);
         }
         self.search_window(&ctx);
         self.sync_window(&ctx);
 
         // Toast singkat (offset berubah, lirik manual dipakai, info per-kata).
-        if let Some((msg, t, dur)) = self.toast.clone().filter(|_| !hit::resize_active()) {
+        if let Some((msg, t, dur)) = self.toast.clone() {
             let age = t.elapsed().as_secs_f32();
             if age > dur {
                 self.toast = None;
