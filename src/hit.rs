@@ -31,6 +31,18 @@ pub fn is_foreground() -> bool {
     unsafe { GetForegroundWindow().0 as isize == raw }
 }
 
+/// User sedang memegang tepi window: Windows sedang menjalankan sizing loop
+/// dan mouse di-capture ke window ini. Dipakai supaya chrome tidak sempat
+/// fade-out saat drag berhenti sedetik.
+pub fn is_sizing() -> bool {
+    let raw = WINDOW.load(Ordering::Relaxed);
+    if raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd }
+}
+
 /// Batas seluruh desktop virtual (semua monitor), px fisik: (x, y, w, h).
 pub fn virtual_screen() -> (i32, i32, i32, i32) {
     use windows::Win32::UI::WindowsAndMessaging::{

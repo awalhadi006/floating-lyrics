@@ -988,6 +988,8 @@ struct App {
     /// supaya ellipsis tidak menambah/menghapus huruf tiap piksel drag.
     title_shown: String,
     title_shown_w: f32,
+    /// Lebar yang dipakai untuk membungkus lirik, dibekukan selama resize.
+    wrap_w: f32,
     /// Keluar diminta dari menu (viewport menu tidak boleh menutup dirinya).
     quit: bool,
     /// WindowLevel dikirim sekali di frame pertama (builder hanya set always-on-top).
@@ -1169,6 +1171,7 @@ impl App {
             resizing: false,
             title_shown: String::new(),
             title_shown_w: 0.0,
+            wrap_w: 0.0,
             quit: false,
             level_applied: false,
             shown: std::array::from_fn(|_| String::new()),
@@ -3307,7 +3310,15 @@ impl App {
             (CENTER - side..=CENTER + side).collect()
         };
         // Teks yang digambar, sudah diromaniisasi bila opsinya aktif.
-        let max_w = (rect.width() - 32.0).max(40.0);
+        //
+        // Lebar untuk pembungkusan dibekukan selama window di-drag: mengubah
+        // 1 px saja bisa memindahkan satu kata ke baris lain, jumlah baris
+        // berubah, dan seluruh blok lirik melompat naik-turun (kedut).
+        let live_w = rect.width();
+        if !self.resizing || self.wrap_w <= 0.0 {
+            self.wrap_w = live_w;
+        }
+        let max_w = (self.wrap_w - 32.0).max(40.0);
         let mut sizes = [0.0f32; SLOTS];
         for &k in &slots {
             // Ukuran font diatur hanya via menu (config), tidak mengecil saat
@@ -4167,6 +4178,7 @@ impl eframe::App for App {
         let show_chrome = self.menu.is_some()
             || hit::is_foreground()
             || resizing
+            || hit::is_sizing()
             || (!self.cfg.click_through && hovered);
 
         let ppp = ctx.pixels_per_point();
@@ -4206,10 +4218,13 @@ impl eframe::App for App {
             }
         }
 
+        // Saat user memegang tepi window, chrome tidak boleh beranimasi sama
+        // sekali: fade sekecil apa pun di tengah drag terlihat sebagai kedutan.
+        // Waktu animasi 0 membuat nilai langsung ikut target.
         let chrome = ctx.animate_value_with_time(
             egui::Id::unique("chrome"),
             if show_chrome { 1.0 } else { 0.0 },
-            CHROME_ANIM,
+            if hit::is_sizing() { 0.0 } else { CHROME_ANIM },
         );
 
         if !self.hidden {
