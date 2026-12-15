@@ -984,6 +984,10 @@ struct App {
     resize_until: Option<Instant>,
     /// True kalau lebar window baru saja berubah (lihat `resize_until`).
     resizing: bool,
+    /// Judul header yang sedang tampil plus lebarnya, dibekukan selama resize
+    /// supaya ellipsis tidak menambah/menghapus huruf tiap piksel drag.
+    title_shown: String,
+    title_shown_w: f32,
     /// Lebar yang dipakai untuk membungkus lirik, dibekukan selama resize.
     wrap_w: f32,
     /// Keluar diminta dari menu (viewport menu tidak boleh menutup dirinya).
@@ -1165,6 +1169,8 @@ impl App {
             last_panel_w: 0.0,
             resize_until: None,
             resizing: false,
+            title_shown: String::new(),
+            title_shown_w: 0.0,
             wrap_w: 0.0,
             quit: false,
             level_applied: false,
@@ -2537,55 +2543,38 @@ impl App {
         let title_avail = (title_max_w - artist_w).max(40.0);
         // Menghitung ulang potongan judul tiap piksel drag membuat huruf
         // terakhir (dan posisi artis) bergeser-geser di pojok kiri atas.
-        // Selama resize judul digambar utuh lalu dipangkas clip rect, jadi
-        // tidak ada huruf yang berubah/berkedip; baru dipotong ulang (dengan
-        // elipsis) setelah resize selesai.
-        let full_title_w = text_w(ui, &title_plain, 13.0, true);
-        let shown_title = if self.resizing {
-            title_plain.clone()
-        } else {
-            clip_text(ui, &title_plain, 13.0, true, title_avail)
-        };
+        // Selama resize dipakai teks yang sudah ada; baru dipotong ulang kalau
+        // sudah tidak muat atau resize selesai.
+        let shown_title =
+            if self.resizing && self.title_shown_w <= title_avail + 6.0 && !self.title_shown.is_empty()
+            {
+                self.title_shown.clone()
+            } else {
+                clip_text(ui, &title_plain, 13.0, true, title_avail)
+            };
         let title_font = FontId::new(13.0, egui::FontFamily::Name(SEMI.into()));
-        let title_w = if self.resizing {
-            full_title_w
-        } else {
-            text_w(ui, &shown_title, 13.0, true)
-        };
-        let title_span = if self.resizing {
-            title_w.min(title_avail)
-        } else {
-            title_w + artist_w
-        };
+        let title_w = text_w(ui, &shown_title, 13.0, true);
+        self.title_shown = shown_title.clone();
+        self.title_shown_w = title_w;
+        let title_rect = egui::Rect::from_min_size(
+            egui::pos2(title_x0, cy - 18.0),
+            egui::vec2(title_w + artist_w, 36.0),
+        );
         let title_resp = ui.allocate_exact_size(
-            egui::vec2(title_span, 36.0),
+            egui::vec2(title_w + artist_w, 36.0),
             egui::Sense::click_and_drag(),
         );
         self.drag_window(ctx, &title_resp.1);
         let at = egui::pos2(title_x0, cy);
-        if self.resizing {
-            let clip = egui::Rect::from_min_max(
-                egui::pos2(title_x0, cy - 20.0),
-                egui::pos2(title_x0 + title_avail, cy + 20.0),
-            );
-            painter.with_clip_rect(clip).text(
-                at,
+        painter.text(at, Align2::LEFT_CENTER, &shown_title, title_font.clone(), FG);
+        if !artist.is_empty() {
+            painter.text(
+                at + egui::vec2(title_w, 0.0),
                 Align2::LEFT_CENTER,
-                &shown_title,
-                title_font.clone(),
-                FG,
+                &artist_part,
+                FontId::proportional(13.0),
+                DIM,
             );
-        } else {
-            painter.text(at, Align2::LEFT_CENTER, &shown_title, title_font.clone(), FG);
-            if !artist.is_empty() {
-                painter.text(
-                    at + egui::vec2(title_w, 0.0),
-                    Align2::LEFT_CENTER,
-                    &artist_part,
-                    FontId::proportional(13.0),
-                    DIM,
-                );
-            }
         }
         painter.text(
             egui::pos2(status_x, cy),
@@ -4047,9 +4036,6 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        // Resize tepi dijalankan sendiri (bukan sizing loop modal Windows),
-        // jadi harus dipompa tiap frame sebelum layout dihitung.
-        hit::poll_resize();
         // eframe memasang WS_CAPTION lagi setelah install(); rapikan tiap frame (no-op kalau sudah bersih).
         hit::enforce_borderless();
         // Builder hanya bisa always-on-top; status pin dari config diterapkan di sini.
@@ -4187,7 +4173,7 @@ impl eframe::App for App {
             self.resize_until = Some(Instant::now() + Duration::from_millis(400));
         }
         self.last_panel_w = panel_w;
-        let resizing = hit::resize_active() || self.resize_until.is_some_and(|t| Instant::now() < t);
+        let resizing = self.resize_until.is_some_and(|t| Instant::now() < t);
         self.resizing = resizing;
         let show_chrome = self.menu.is_some()
             || hit::is_foreground()
@@ -4343,11 +4329,7 @@ impl eframe::App for App {
         let fade_running = self.cfg.hide_paused
             && !self.snap.playing
             && self.last_playing.elapsed() < Duration::from_millis(2_000);
-        // Selama user memegang tepi window, gambar secepat mungkin: tiap
-        // milidetik tambahan = frame lama yang diregangkan Windows di tepi.
-        let wait = if hit::is_sizing() {
-            0
-        } else if resizing {
+        let wait = if resizing {
             16
         } else if self.snap.playing
             || show_chrome
