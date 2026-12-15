@@ -1,10 +1,17 @@
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VK_LBUTTON,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT,
+    HTTOPLEFT, HTTOPRIGHT, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowPos,
+    WM_CAPTURECHANGED, WM_LBUTTONUP, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP, WM_NCPAINT,
 };
 
 static PASSTHROUGH: AtomicBool = AtomicBool::new(false);
@@ -180,6 +187,136 @@ pub fn hwnd() -> Option<HWND> {
 /// 8 px tepi window tetap bisa di-drag untuk resize walau tanpa WS_THICKFRAME.
 const RESIZE_EDGE: i32 = 8;
 
+/// Resize yang dijalankan sendiri. `DefWindowProc` punya sizing loop modal
+/// yang memblokir event loop aplikasi: selama user men-drag tepi, egui tidak
+/// menggambar satu frame pun dan Windows meregangkan frame terakhir (semua
+/// teks/tombol terlihat kedut). Karena itu tombol tepi diambil alih di sini.
+struct ResizeDrag {
+    /// Window rect saat tombol ditekan (px fisik), tetap sebagai jangkar.
+    start: RECT,
+    /// Rect terakhir yang sudah diterapkan (biar tidak SetWindowPos tiap frame).
+    last: RECT,
+    /// Posisi kursor saat tombol ditekan.
+    cursor: (i32, i32),
+    /// Arah yang di-drag: -1/0/1 per sumbu.
+    dx: i32,
+    dy: i32,
+}
+
+/// Ukuran minimum window saat resize manual, px fisik.
+const MIN_RESIZE: (i32, i32) = (300, 96);
+
+static RESIZE: Mutex<Option<ResizeDrag>> = Mutex::new(None);
+
+fn global_cursor() -> Option<(i32, i32)> {
+    let mut p = POINT::default();
+    unsafe { GetCursorPos(&mut p) }.ok()?;
+    Some((p.x, p.y))
+}
+
+/// Terapkan resize yang sedang berjalan. Dipanggil tiap frame oleh app; selama
+/// true app wajib terus repaint (tanpa event pun) supaya tepi window dan isinya
+/// bergerak bersama.
+pub fn poll_resize() -> bool {
+    // Salin state dulu: SetWindowPos di bawah memicu pesan window secara
+    // sinkron, jadi jangan memegang lock saat memanggilnya.
+    let (start, last, cursor, dx, dy) = {
+        let guard = RESIZE.lock().unwrap();
+        match guard.as_ref() {
+            Some(d) => (d.start, d.last, d.cursor, d.dx, d.dy),
+            None => return false,
+        }
+    };
+    let raw = WINDOW.load(Ordering::Relaxed);
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    // Tombol kiri sudah lepas tapi WM_LBUTTONUP tidak sampai: akhiri juga.
+    let down = unsafe { GetKeyState(VK_LBUTTON.0 as i32) } < 0;
+    let Some((cx, cy)) = global_cursor() else {
+        return true;
+    };
+    if !down || raw == 0 {
+        *RESIZE.lock().unwrap() = None;
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        return false;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (start.left, start.top, start.right, start.bottom);
+    let ddx = cx - cursor.0;
+    let ddy = cy - cursor.1;
+    if dx < 0 {
+        x0 = (x0 + ddx).min(x1 - MIN_RESIZE.0);
+    } else if dx > 0 {
+        x1 = (x1 + ddx).max(x0 + MIN_RESIZE.0);
+    }
+    if dy < 0 {
+        y0 = (y0 + ddy).min(y1 - MIN_RESIZE.1);
+    } else if dy > 0 {
+        y1 = (y1 + ddy).max(y0 + MIN_RESIZE.1);
+    }
+    if (x0, y0, x1, y1) != (last.left, last.top, last.right, last.bottom) {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                x0,
+                y0,
+                x1 - x0,
+                y1 - y0,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+        if let Some(d) = RESIZE.lock().unwrap().as_mut() {
+            d.last = RECT {
+                left: x0,
+                top: y0,
+                right: x1,
+                bottom: y1,
+            };
+        }
+    }
+    true
+}
+
+/// Resize manual sedang berjalan (tombol tepi masih ditahan).
+pub fn resize_active() -> bool {
+    RESIZE.lock().unwrap().is_some()
+}
+
+fn start_resize(hwnd: HWND, code: isize) -> bool {
+    let (dx, dy) = match code {
+        c if c == HTLEFT as isize => (-1, 0),
+        c if c == HTRIGHT as isize => (1, 0),
+        c if c == HTTOP as isize => (0, -1),
+        c if c == HTBOTTOM as isize => (0, 1),
+        c if c == HTTOPLEFT as isize => (-1, -1),
+        c if c == HTTOPRIGHT as isize => (1, -1),
+        c if c == HTBOTTOMLEFT as isize => (-1, 1),
+        c if c == HTBOTTOMRIGHT as isize => (1, 1),
+        _ => return false,
+    };
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return false;
+    }
+    let Some(cursor) = global_cursor() else {
+        return false;
+    };
+    *RESIZE.lock().unwrap() = Some(ResizeDrag {
+        start: rect,
+        last: rect,
+        cursor,
+        dx,
+        dy,
+    });
+    unsafe {
+        SetCapture(hwnd);
+        // Klik tepi tetap mengaktifkan window seperti sizing loop bawaan.
+        let _ = SetForegroundWindow(hwnd);
+    }
+    true
+}
+
 fn resize_hit(hwnd: HWND, lparam: LPARAM) -> Option<isize> {
     let raw = lparam.0 as u32;
     let x = (raw & 0xFFFF) as u16 as i16 as i32;
@@ -223,6 +360,22 @@ unsafe extern "system" fn subclass_proc(
 ) -> LRESULT {
     if msg == WM_NCHITTEST && FULL.load(Ordering::Relaxed) {
         return LRESULT(-1);
+    }
+    // Tepi window: mulai resize sendiri, jangan lepas ke DefWindowProc yang
+    // akan menjalankan sizing loop modal dan membekukan render.
+    if msg == WM_NCLBUTTONDOWN && start_resize(hwnd, wparam.0 as isize) {
+        return LRESULT(0);
+    }
+    if (msg == WM_LBUTTONUP || msg == WM_NCLBUTTONUP) && resize_active() {
+        *RESIZE.lock().unwrap() = None;
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        // Jangan ditelan: egui tetap harus melihat tombol lepas.
+        return DefSubclassProc(hwnd, msg, wparam, lparam);
+    }
+    if msg == WM_CAPTURECHANGED && resize_active() {
+        *RESIZE.lock().unwrap() = None;
     }
     // DWM menyisakan 1 px bingkai di atas (client mulai 1 px di bawah window),
     // jadi garis abu-abu tipis muncul di puncak overlay. Client = seluruh window.

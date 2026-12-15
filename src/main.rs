@@ -4036,6 +4036,9 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Resize tepi dijalankan sendiri (bukan sizing loop modal Windows),
+        // jadi harus dipompa tiap frame sebelum layout dihitung.
+        hit::poll_resize();
         // eframe memasang WS_CAPTION lagi setelah install(); rapikan tiap frame (no-op kalau sudah bersih).
         hit::enforce_borderless();
         // Builder hanya bisa always-on-top; status pin dari config diterapkan di sini.
@@ -4173,7 +4176,7 @@ impl eframe::App for App {
             self.resize_until = Some(Instant::now() + Duration::from_millis(400));
         }
         self.last_panel_w = panel_w;
-        let resizing = self.resize_until.is_some_and(|t| Instant::now() < t);
+        let resizing = hit::resize_active() || self.resize_until.is_some_and(|t| Instant::now() < t);
         self.resizing = resizing;
         let show_chrome = self.menu.is_some()
             || hit::is_foreground()
@@ -4329,7 +4332,11 @@ impl eframe::App for App {
         let fade_running = self.cfg.hide_paused
             && !self.snap.playing
             && self.last_playing.elapsed() < Duration::from_millis(2_000);
-        let wait = if resizing {
+        // Selama user memegang tepi window, gambar secepat mungkin: tiap
+        // milidetik tambahan = frame lama yang diregangkan Windows di tepi.
+        let wait = if hit::is_sizing() {
+            0
+        } else if resizing {
             16
         } else if self.snap.playing
             || show_chrome
