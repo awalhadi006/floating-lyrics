@@ -637,26 +637,6 @@ fn mmss(secs: f64) -> String {
     format!("{:02}:{:02}", s / 60, s % 60)
 }
 
-/// Fase animasi titik-titik yang bergerak (bounce), berdasarkan milidetik.
-fn idle_dots_phase(millis: u64) -> &'static str {
-    match (millis / 125) % 8 {
-        0 => ".  ",
-        1 => ".. ",
-        2 => "...",
-        3 => " ..",
-        4 => "  .",
-        5 => " ..",
-        6 => ".. ",
-        _ => ".  ",
-    }
-}
-
-/// Titik-titik yang bergerak untuk jeda / instrumental.
-/// Digantikan teks lirik sebelumnya saat tidak ada baris aktif.
-fn idle_dots(now: Instant) -> String {
-    idle_dots_phase(now.elapsed().as_millis() as u64).into()
-}
-
 /// Nama pendek sumber pemutar dari app id SMTC. App id tak dikenal dipakai apa
 /// adanya (dipotong oleh `clip_text` di menu).
 fn app_label(app_id: &str) -> String {
@@ -3326,7 +3306,7 @@ impl App {
             }
             _ => {
                 want[CENTER] = if show_dots {
-                    String::new()
+                    "...".to_string()
                 } else if self.snap.has_track() {
                     let artist = clean_artist(&self.snap.artist)
                         .map(|a| format!(" — {a}"))
@@ -3479,7 +3459,7 @@ impl App {
             } else {
                 1.0
             };
-            if animating && !self.prev_shown[k].is_empty() && !(show_dots && k == CENTER) {
+            if animating && !self.prev_shown[k].is_empty() {
                 self.draw_text_wrapped(
                     ui,
                     egui::pos2(rect.center().x, cy - 8.0 * e),
@@ -3489,22 +3469,15 @@ impl App {
                     k == CENTER,
                 );
             }
-            if show_dots && k == CENTER {
-                // Titik-titik bergerak untuk jeda / instrumental.
-                let center = egui::pos2(rect.center().x, cy);
-                let color = tint(base, slot_fade);
-                self.draw_text(
-                    ui,
-                    center,
-                    sizes[k],
-                    &idle_dots(Instant::now()),
-                    color,
-                    true,
-                );
-            } else if !self.shown[k].is_empty() {
+            if !self.shown[k].is_empty() {
                 let f = if animating { e } else { 1.0 };
-                let center = egui::pos2(rect.center().x, cy);
+                let mut center = egui::pos2(rect.center().x, cy);
                 let color = tint(base, f * slot_fade);
+                if show_dots && k == CENTER {
+                    // Titik-titik melompat naik-turun saat jeda / instrumental.
+                    center.y += Instant::now().elapsed().as_secs_f32().sin() * 6.0;
+                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                }
                 if k == CENTER && self.cfg.word_karaoke && !self.cfg.romanize {
                     if let Some(words) = active_words.filter(|w| !w.is_empty()) {
                         self.draw_word_karaoke(ui, center, sizes[k], words, pos, color, max_w);
@@ -4633,19 +4606,5 @@ mod tests {
             "Menghubungi LRCLIB untuk lagu ini."
         );
         assert!(PanelState::from_lookup(&Lookup::Found(lyrics::Lyrics::default())).is_none());
-    }
-
-    #[test]
-    fn idle_dots_cycles_through_phases() {
-        let phases: Vec<&str> = (0..8).map(|i| idle_dots_phase(i * 125)).collect();
-        assert_eq!(
-            phases,
-            [".  ", ".. ", "...", " ..", "  .", " ..", ".. ", ".  "]
-        );
-        // Fase 8 = fase 0 (ulang), dan tidak ada fase kosong.
-        assert_eq!(idle_dots_phase(0), idle_dots_phase(8 * 125));
-        for m in 0..1000 {
-            assert!(!idle_dots_phase(m).is_empty());
-        }
     }
 }
