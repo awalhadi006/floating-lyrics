@@ -63,7 +63,23 @@ impl Lyrics {
         (idx > 0).then(|| idx - 1)
     }
 
-
+    /// Perkiraan waktu baris `idx` berhenti ditampilkan: awal baris berikutnya.
+    /// Untuk baris terakhir, pakai jarak ke baris sebelumnya (dibatasi 3–10
+    /// dtk) supaya outro instrumental tidak terus menampilkan lirik terakhir.
+    pub fn line_end(&self, idx: usize) -> Option<Duration> {
+        if let Some(next) = self.lines.get(idx + 1) {
+            return Some(next.at);
+        }
+        let n = self.lines.len();
+        if idx + 1 == n && n >= 2 {
+            let gap = self.lines[n - 1]
+                .at
+                .saturating_sub(self.lines[n - 2].at)
+                .clamp(Duration::from_secs(3), Duration::from_secs(10));
+            return Some(self.lines[n - 1].at + gap);
+        }
+        None
+    }
 }
 
 pub fn parse_time(tag: &str) -> Option<Duration> {
@@ -1059,6 +1075,18 @@ mod tests {
         assert_eq!(l.index_at(Duration::from_millis(2_500)), Some(1));
         assert_eq!(l.index_at(Duration::from_millis(500)), None);
         assert_eq!(Lyrics::default().index_at(Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn line_end_uses_next_start_then_last_gap() {
+        let l = parse_lrc("[00:01.00] one\n[00:04.00] two\n");
+        assert_eq!(l.line_end(0), Some(Duration::from_secs(4)));
+        // Baris terakhir: jarak 3 dtk ke baris sebelumnya (batas 3–10 dtk).
+        assert_eq!(l.line_end(1), Some(Duration::from_secs(7)));
+        assert_eq!(l.line_end(2), None);
+        // Lirik satu baris: tidak ada perkiraan durasi.
+        let single = parse_lrc("[00:05.00] only\n");
+        assert_eq!(single.line_end(0), None);
     }
 
     #[test]

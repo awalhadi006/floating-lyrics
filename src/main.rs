@@ -3218,6 +3218,28 @@ impl App {
     }
 
     /// Gambar baris teks yang sudah dibungkus di tengah, tanpa gelembung.
+    /// Tiga titik yang memantul naik-turun bergantian saat jeda/instrumental.
+    /// Pakai `line_t0.elapsed()` (bukan `Instant::now()`), dan minta repaint
+    /// terus selama titik tampil supaya animasinya jalan.
+    fn draw_dots(&self, ui: &egui::Ui, center: egui::Pos2, size: f32, color: Color32) {
+        let t = self.line_t0.elapsed().as_secs_f32();
+        let step = size * 0.45;
+        for i in 0..3usize {
+            let x = center.x + (i as f32 - 1.0) * step;
+            let y = center.y
+                - (t * 4.0 + i as f32 * std::f32::consts::PI).sin() * size * 0.16;
+            self.draw_text_wrapped(
+                ui,
+                egui::pos2(x, y),
+                size,
+                &[".".to_string()],
+                color,
+                true,
+            );
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+    }
+
     fn draw_text_wrapped(
         &self,
         ui: &egui::Ui,
@@ -3284,15 +3306,20 @@ impl App {
 
         let pos = self.position();
         let cur_idx = loaded.and_then(|l| l.index_at(pos));
-        // Tidak ada baris aktif (intro instrumental, jeda antar baris, atau lagu
+        // Tidak ada baris aktif (intro instrumental, jeda, outro, atau lagu
         // tanpa lirik): tampilkan animasi titik-titik yang bergerak di tengah,
-        // bukan teks lirik sebelumnya.
-        let show_dots = cur_idx.is_none() && self.snap.has_track();
+        // bukan teks lirik sebelumnya. Baris terakhir juga dianggap selesai
+        // setelah perkiraan durasinya supaya outro menampilkan titik.
+        let line_ended = match (loaded, cur_idx) {
+            (Some(l), Some(i)) => l.line_end(i).is_some_and(|end| pos > end),
+            _ => false,
+        };
+        let show_dots = self.snap.has_track() && (cur_idx.is_none() || line_ended);
         let mut active_words: Option<&[Word]> = None;
         let mut want: [String; SLOTS] = std::array::from_fn(|_| String::new());
         let mut want_roman: [Option<String>; SLOTS] = std::array::from_fn(|_| None);
         match (loaded, cur_idx) {
-            (Some(l), Some(i)) => {
+            (Some(l), Some(i)) if !line_ended => {
                 active_words = l.lines.get(i).map(|ln| ln.words.as_slice());
                 for (slot, text) in want.iter_mut().enumerate() {
                     let j = i as isize + slot as isize - CENTER as isize;
@@ -3459,24 +3486,31 @@ impl App {
             } else {
                 1.0
             };
+            let prev_is_dots = self.prev_shown[k] == "...";
             if animating && !self.prev_shown[k].is_empty() {
-                self.draw_text_wrapped(
-                    ui,
-                    egui::pos2(rect.center().x, cy - 8.0 * e),
-                    sizes[k],
-                    &self.prev_wrap[k].lines,
-                    tint(base, (1.0 - e) * slot_fade),
-                    k == CENTER,
-                );
+                let prev_center = egui::pos2(rect.center().x, cy - 8.0 * e);
+                let prev_color = tint(base, (1.0 - e) * slot_fade);
+                if prev_is_dots && k == CENTER {
+                    self.draw_dots(ui, prev_center, sizes[k], prev_color);
+                } else {
+                    self.draw_text_wrapped(
+                        ui,
+                        prev_center,
+                        sizes[k],
+                        &self.prev_wrap[k].lines,
+                        prev_color,
+                        k == CENTER,
+                    );
+                }
             }
             if !self.shown[k].is_empty() {
                 let f = if animating { e } else { 1.0 };
-                let mut center = egui::pos2(rect.center().x, cy);
+                let center = egui::pos2(rect.center().x, cy);
                 let color = tint(base, f * slot_fade);
                 if show_dots && k == CENTER {
-                    // Titik-titik melompat naik-turun saat jeda / instrumental.
-                    center.y += Instant::now().elapsed().as_secs_f32().sin() * 6.0;
-                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                    self.draw_dots(ui, center, sizes[k], color);
+                    y += heights[k] + gap;
+                    continue;
                 }
                 if k == CENTER && self.cfg.word_karaoke && !self.cfg.romanize {
                     if let Some(words) = active_words.filter(|w| !w.is_empty()) {
