@@ -3226,8 +3226,10 @@ impl App {
         let step = size * 0.45;
         for i in 0..3usize {
             let x = center.x + (i as f32 - 1.0) * step;
+            // Fase berjarak 120° (kiri → tengah → kanan), bukan 180° yang
+            // membuat titik kiri-kanan bergerak sama persis.
             let y = center.y
-                - (t * 4.0 + i as f32 * std::f32::consts::PI).sin() * size * 0.16;
+                - (t * 4.0 - i as f32 * std::f32::consts::TAU / 3.0).sin() * size * 0.16;
             self.draw_text_wrapped(
                 ui,
                 egui::pos2(x, y),
