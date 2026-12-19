@@ -175,7 +175,7 @@ fn main() -> eframe::Result {
             hit::install(cc);
             load_fonts(&cc.egui_ctx, &start.font);
             hit::set_passthrough(start.click_through);
-            Ok(Box::new(App::new(start)))
+            Ok(Box::new(App::new(start, &cc.egui_ctx)))
         }),
     );
     dbg_log(&format!("run_native selesai: {:?}", r.as_ref().err()));
@@ -568,6 +568,19 @@ fn menu_row(ui: &mut egui::Ui, label: &str, hint: Option<(&str, Color32)>, dange
         );
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// Baris info tanpa hover/klik, untuk label versi di kaki menu.
+fn menu_info(ui: &mut egui::Ui, text: &str) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 22.0), egui::Sense::hover());
+    ui.painter().text(
+        rect.left_center() + egui::vec2(12.0, 0.0),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(12.0),
+        DIM,
+    );
 }
 
 fn text_w(ui: &egui::Ui, text: &str, size: f32, strong: bool) -> f32 {
@@ -1032,6 +1045,9 @@ struct App {
     search_rx: Receiver<(u64, Option<Vec<Record>>)>,
     /// Nomor pencarian terakhir; hasil dengan nomor lama dibuang.
     search_gen: u64,
+    update_tx: Sender<update::Event>,
+    update_rx: Receiver<update::Event>,
+    update: UpdateState,
     /// Nomor lookup lirik terakhir; fetch lama yang selesai terlambat tidak
     /// boleh menimpa hasil lagu yang sudah berganti.
     lookup_gen: Arc<AtomicU64>,
@@ -1053,6 +1069,16 @@ enum LyricFilter {
 }
 
 /// Submenu yang sedang terbuka di dalam menu.
+/// Status pembaruan aplikasi.
+#[derive(Clone, Debug)]
+enum UpdateState {
+    Idle,
+    Checking,
+    Available(update::Release),
+    Downloading,
+    Failed,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuSub {
     Color,
@@ -1135,10 +1161,13 @@ fn lrc_from_stamps(lines: &[String], stamps: &[Option<Duration>]) -> String {
 }
 
 impl App {
-    fn new(cfg: Config) -> Self {
+    fn new(cfg: Config, ctx: &egui::Context) -> Self {
         let (snap_tx, snap_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (search_tx, search_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
+        update::cleanup_old();
+        update::spawn_check(update_tx.clone(), ctx.clone());
         let source = Arc::new(ArcSwap::from_pointee(cfg.source_app.clone()));
         let sessions = Arc::new(ArcSwap::from_pointee(Vec::new()));
         // Kunci auto-fit kosong saat startup: frame pertama langsung
@@ -1199,6 +1228,9 @@ impl App {
             search_tx,
             search_rx,
             search_gen: 0,
+            update_tx,
+            update_rx,
+            update: UpdateState::Checking,
             lookup_gen: Arc::new(AtomicU64::new(0)),
             file_msg: None,
             drag_anchor: None,
@@ -2435,6 +2467,13 @@ impl App {
             Icon::Dots,
             if menu_active { MINT } else { NEXT_FG },
         );
+        if matches!(self.update, UpdateState::Available(_)) {
+            painter.circle_filled(
+                menu_rect_local.right_top() + egui::vec2(-7.0, 7.0),
+                3.0,
+                MINT,
+            );
+        }
         let menu_resp = menu_resp.on_hover_text("Menu");
         bx += btn_sz + 4.0;
 
@@ -4008,12 +4047,37 @@ impl App {
                             self.hidden = true;
                             close = true;
                         }
+                        let state = self.update.clone();
+                        match state {
+                            UpdateState::Available(rel) => {
+                                let label = format!("Perbarui ke v{}", rel.version);
+                                if menu_row(ui, &label, Some(("baru", MINT)), false) {
+                                    self.update = UpdateState::Downloading;
+                                    update::spawn_download(
+                                        self.update_tx.clone(),
+                                        ctx.clone(),
+                                        rel,
+                                    );
+                                }
+                            }
+                            UpdateState::Downloading => {
+                                menu_row(ui, "Mengunduh update…", None, false);
+                            }
+                            _ => {
+                                let cur = format!("v{}", update::VERSION);
+                                if menu_row(ui, "Cek pembaruan", Some((&cur, DIM)), false) {
+                                    self.update = UpdateState::Checking;
+                                    update::spawn_check(self.update_tx.clone(), ctx.clone());
+                                }
+                            }
+                        }
                         menu_sep(ui);
 
                         if menu_row(ui, "Keluar", None, true) {
                             quit = true;
                             close = true;
                         }
+                        menu_info(ui, &format!("Floating Lyrics v{}", update::VERSION));
                             });
                         // Window pas dengan isi: hasil ukuran disimpan untuk
                         // frame berikutnya lewat variabel luar.
@@ -4128,6 +4192,38 @@ impl eframe::App for App {
                     w.failed = true;
                     w.selected = None;
                     w.results.clear();
+                }
+            }
+        }
+        while let Ok(ev) = self.update_rx.try_recv() {
+            match ev {
+                update::Event::Checked(Ok(Some(rel))) => {
+                    self.toast = Some((
+                        format!("Versi v{} tersedia — buka menu", rel.version),
+                        Instant::now(),
+                        4.0,
+                    ));
+                    self.update = UpdateState::Available(rel);
+                }
+                update::Event::Checked(_) => self.update = UpdateState::Idle,
+                update::Event::Downloaded(Ok(path)) => match update::apply(&path) {
+                    Ok(()) => self.quit = true,
+                    Err(e) => {
+                        self.toast = Some((
+                            format!("Gagal memasang update: {e}"),
+                            Instant::now(),
+                            5.0,
+                        ));
+                        self.update = UpdateState::Failed;
+                    }
+                },
+                update::Event::Downloaded(Err(e)) => {
+                    self.toast = Some((
+                        format!("Gagal mengunduh update: {e}"),
+                        Instant::now(),
+                        5.0,
+                    ));
+                    self.update = UpdateState::Failed;
                 }
             }
         }
