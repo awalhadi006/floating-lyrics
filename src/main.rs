@@ -7,6 +7,7 @@ mod media;
 mod romaji;
 mod sync;
 mod ttml;
+mod update;
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::atomic::{AtomicU64, Ordering};
