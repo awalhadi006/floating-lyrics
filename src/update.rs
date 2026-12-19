@@ -1,8 +1,16 @@
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const API: &str = "https://api.github.com/repos/awalhadi006/floating-lyrics/releases/latest";
 const UA: &str = concat!("floating-lyrics/", env!("CARGO_PKG_VERSION"));
+
+#[derive(Debug)]
+pub enum Event {
+    Checked(Result<Option<Release>, String>),
+    Downloaded(Result<PathBuf, String>),
+}
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -66,6 +74,103 @@ fn parts(v: &str) -> [u64; 3] {
     out
 }
 
+fn update_dir() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    base.join("floating-lyrics").join("update")
+}
+
+/// Unduh asset rilis ke folder update. Ukuran dicek supaya unduhan terputus
+/// tidak pernah dipasang.
+pub fn download(rel: &Release) -> Result<PathBuf, String> {
+    let name = rel
+        .url
+        .rsplit('/')
+        .next()
+        .filter(|n| n.to_ascii_lowercase().ends_with(".exe"))
+        .unwrap_or("floating-lyrics-update.exe");
+    let dir = update_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("siapkan folder update: {e}"))?;
+    let path = dir.join(name);
+    let resp = agent()
+        .get(&rel.url)
+        .call()
+        .map_err(|e| format!("unduh gagal: {e}"))?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        return Err(format!("unduh HTTP {status}"));
+    }
+    let bytes = resp
+        .into_body()
+        .read_to_vec()
+        .map_err(|e| format!("baca unduhan: {e}"))?;
+    if rel.size > 0 && bytes.len() as u64 != rel.size {
+        return Err(format!(
+            "unduhan tidak lengkap ({} dari {} byte)",
+            bytes.len(),
+            rel.size
+        ));
+    }
+    std::fs::write(&path, &bytes).map_err(|e| format!("simpan unduhan: {e}"))?;
+    Ok(path)
+}
+
+fn old_path(current: &Path) -> PathBuf {
+    let stem = current
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("floating-lyrics");
+    current.with_file_name(format!("{stem}.old.exe"))
+}
+
+/// Tukar exe yang sedang jalan dengan unduhan. Windows mengizinkan rename exe
+/// yang berjalan; kalau penyalinan gagal, exe lama dikembalikan.
+fn swap(current: &Path, new_exe: &Path) -> Result<(), String> {
+    let old = old_path(current);
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(current, &old).map_err(|e| format!("pindahkan exe lama: {e}"))?;
+    if let Err(e) = std::fs::copy(new_exe, current) {
+        let _ = std::fs::rename(&old, current);
+        return Err(format!("salin exe baru: {e}"));
+    }
+    Ok(())
+}
+
+/// Pasang unduhan lalu jalankan versi baru. Pemanggil menutup aplikasi setelah
+/// ini berhasil.
+pub fn apply(new_exe: &Path) -> Result<(), String> {
+    let current = std::env::current_exe().map_err(|e| format!("cari exe aktif: {e}"))?;
+    swap(&current, new_exe)?;
+    std::process::Command::new(&current)
+        .spawn()
+        .map_err(|e| format!("jalankan versi baru: {e}"))?;
+    Ok(())
+}
+
+/// Hapus exe lama sisa pembaruan sebelumnya (best effort).
+pub fn cleanup_old() {
+    if let Ok(current) = std::env::current_exe() {
+        let _ = std::fs::remove_file(old_path(&current));
+    }
+}
+
+pub fn spawn_check(tx: Sender<Event>, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let r = check();
+        let _ = tx.send(Event::Checked(r));
+        ctx.request_repaint();
+    });
+}
+
+pub fn spawn_download(tx: Sender<Event>, ctx: egui::Context, rel: Release) {
+    std::thread::spawn(move || {
+        let r = download(&rel);
+        let _ = tx.send(Event::Downloaded(r));
+        ctx.request_repaint();
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +203,33 @@ mod tests {
     fn parse_release_rejects_missing_exe() {
         let json = r#"{"tag_name": "v1.2.0", "assets": [{"name": "notes.txt"}]}"#;
         assert!(parse_release(json).is_none());
+    }
+
+    #[test]
+    fn swap_replaces_exe_and_keeps_old_copy() {
+        let dir = temp_dir("swap-ok");
+        let cur = dir.join("app.exe");
+        let new = dir.join("new.exe");
+        std::fs::write(&cur, b"lama").unwrap();
+        std::fs::write(&new, b"baru").unwrap();
+        swap(&cur, &new).unwrap();
+        assert_eq!(std::fs::read(&cur).unwrap(), b"baru");
+        assert_eq!(std::fs::read(dir.join("app.old.exe")).unwrap(), b"lama");
+    }
+
+    #[test]
+    fn swap_restores_old_when_copy_fails() {
+        let dir = temp_dir("swap-fail");
+        let cur = dir.join("app.exe");
+        std::fs::write(&cur, b"lama").unwrap();
+        assert!(swap(&cur, &dir.join("hilang.exe")).is_err());
+        assert_eq!(std::fs::read(&cur).unwrap(), b"lama");
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("fl-update-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }
