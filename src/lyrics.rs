@@ -63,12 +63,29 @@ impl Lyrics {
         (idx > 0).then(|| idx - 1)
     }
 
-    /// Perkiraan waktu baris `idx` berhenti ditampilkan: awal baris berikutnya.
-    /// Untuk baris terakhir, pakai jarak ke baris sebelumnya (dibatasi 3–10
-    /// dtk) supaya outro instrumental tidak terus menampilkan lirik terakhir.
+    /// Perkiraan waktu baris `idx` berhenti ditampilkan: awal baris berikutnya,
+    /// kecuali jeda ke baris berikutnya jauh lebih panjang dari perkiraan
+    /// durasi baris — maka baris dianggap selesai lebih awal dan sisa jeda
+    /// ditampilkan sebagai titik-titik. Untuk baris terakhir, pakai jarak ke
+    /// baris sebelumnya (dibatasi 3–10 dtk) supaya outro tidak membeku.
     pub fn line_end(&self, idx: usize) -> Option<Duration> {
         if let Some(next) = self.lines.get(idx + 1) {
-            return Some(next.at);
+            let line = self.lines.get(idx)?;
+            let est = match line.words.last() {
+                // Ada timestamp kata: akhir kata terakhir + ekor ~1,2 dtk.
+                Some(w) => w
+                    .at
+                    .saturating_sub(line.at)
+                    .saturating_add(Duration::from_millis(1200))
+                    .max(Duration::from_secs(3)),
+                None => est_line_len(&line.text),
+            };
+            let gap = next.at.saturating_sub(line.at);
+            return Some(if gap > est + Duration::from_secs(3) {
+                line.at + est
+            } else {
+                next.at
+            });
         }
         let n = self.lines.len();
         if idx + 1 == n && n >= 2 {
@@ -80,6 +97,13 @@ impl Lyrics {
         }
         None
     }
+}
+
+/// Perkiraan lama satu baris dinyanyikan dari jumlah karakter non-spasi:
+/// 1,5 dtk + 0,35 dtk/karakter, dibatasi 3–10 dtk.
+fn est_line_len(text: &str) -> Duration {
+    let chars = text.chars().filter(|c| !c.is_whitespace()).count() as f32;
+    Duration::from_secs_f32((1.5 + chars * 0.35).clamp(3.0, 10.0))
 }
 
 pub fn parse_time(tag: &str) -> Option<Duration> {
@@ -1087,6 +1111,17 @@ mod tests {
         // Lirik satu baris: tidak ada perkiraan durasi.
         let single = parse_lrc("[00:05.00] only\n");
         assert_eq!(single.line_end(0), None);
+    }
+
+    #[test]
+    fn line_end_fills_long_mid_song_gap() {
+        // Jeda 20 dtk setelah baris pendek: baris dianggap selesai setelah
+        // perkiraan durasinya (1,5 + 5*0,35 = 3,25 dtk), bukan menunggu 20 dtk.
+        let l = parse_lrc("[00:01.00] short\n[00:21.00] next\n");
+        assert_eq!(l.line_end(0), Some(Duration::from_millis(4_250)));
+        // Jeda normal (5 dtk) tetap menunggu baris berikutnya.
+        let short_gap = parse_lrc("[00:01.00] short\n[00:06.00] next\n");
+        assert_eq!(short_gap.line_end(0), Some(Duration::from_secs(6)));
     }
 
     #[test]
