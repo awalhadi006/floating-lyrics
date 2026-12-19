@@ -3226,9 +3226,9 @@ impl App {
         let step = size * 0.45;
         for i in 0..3usize {
             let x = center.x + (i as f32 - 1.0) * step;
-            // Kiri & kanan sefase (naik bersama), tengah berlawanan fase (turun).
-            let y = center.y
-                - (t * 4.0 + i as f32 * std::f32::consts::PI).sin() * size * 0.16;
+            // Semua titik searah (naik bersama, turun bersama) tapi diberi
+            // jeda fase kecil berurutan kiri → tengah → kanan agar bergelombang.
+            let y = center.y - (t * 4.0 - i as f32 * 0.9).sin() * size * 0.16;
             self.draw_text_wrapped(
                 ui,
                 egui::pos2(x, y),
