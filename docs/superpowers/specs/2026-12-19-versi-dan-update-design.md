@@ -38,8 +38,10 @@ memasang apa pun tanpa izin.
 ## Yang dibangun
 
 - `src/update.rs` baru:
-  - `check()` — GET `api.github.com/repos/awalhadi006/floating-lyrics/releases/latest`,
-    ambil `tag_name` dan asset pertama berakhiran `.exe`.
+  - `check()` — GET `github.com/awalhadi006/floating-lyrics/releases/latest`,
+    baca URL akhir redirect (`/releases/tag/vX.Y.Z`), lalu susun URL asset
+    `FloatingLyrics-vX.Y.Z-windows-x64.exe` sesuai aturan rilis. Sengaja bukan
+    api.github.com karena rate limit API per IP.
   - `newer(tag)` — bandingkan angka versi dengan `CARGO_PKG_VERSION`.
   - `download(url)` — simpan ke `%LOCALAPPDATA%\floating-lyrics\update\`,
     tolak file yang jauh lebih kecil dari ukuran asset.
@@ -71,6 +73,6 @@ memasang apa pun tanpa izin.
 
 - Exe di folder tanpa izin tulis (mis. `Program Files`) gagal dipasang; pesan
   galat menyuruh pengguna memindahkan exe atau mengunduh manual.
-- Rate limit API GitHub tanpa token (60/jam per IP) hanya membuat cek gagal
-  senyap; baris "Cek pembaruan" tetap tersedia.
+- Verifikasi ukuran memakai `Content-Length` respons unduhan dan cek header
+  `MZ`; rate limit API GitHub tidak berlaku karena tidak memakai API.
 - Proses baru dijalankan dari proses lama, jadi tidak kena MOTW/SmartScreen.
