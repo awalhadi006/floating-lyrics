@@ -39,6 +39,8 @@ Ambil `floating-lyrics.exe` dari [**Releases**](https://github.com/awalhadi006/f
 - **Mode bersih** — hanya lirik, tanpa header/footer/latar.
 - **Klik tembus** — body lirik meneruskan klik ke aplikasi di bawahnya.
 - **Pilih sumber** — pakai sesi pemutar tertentu bila ada beberapa aplikasi musik aktif.
+- **Versi & pembaruan** — versi tampil di menu; bila ada rilis baru, menu menawarkan
+  `Perbarui ke vX.Y.Z` dan aplikasi mengganti dirinya sendiri lalu restart.
 
 ## 📸 Tampilan
 
@@ -106,6 +108,7 @@ Binary: `target\release\floating-lyrics.exe`.
 | --- | --- |
 | Config | `%APPDATA%\floating-lyrics\config.json` |
 | Cache lirik | `%LOCALAPPDATA%\floating-lyrics\cache\*.lrc` |
+| Unduhan update | `%LOCALAPPDATA%\floating-lyrics\update\` |
 | Ikon | `assets/app.ico` |
 
 ## 🧱 Struktur
@@ -130,6 +133,9 @@ docs/          # Gambar & catatan
 - Renderer sengaja **OpenGL (Glow)**, bukan wgpu: surface wgpu/DX12 di mesin ini tidak mendukung alpha sehingga window jadi hitam pekat.
 - `enforce_borderless()` membuang `WS_CAPTION`/`WS_THICKFRAME` agar Windows 11 tidak menggambar tepi/bayangan.
 - `–` (minimize) tetap bisa dipulihkan lewat ikon taskbar.
+- Update memerlukan internet dan menulis ke folder exe. Bila folder tidak bisa
+  ditulisi, pemasangan gagal dengan pesan dan versi lama tetap berjalan;
+  `config.json` tidak berubah.
 
 ---
 

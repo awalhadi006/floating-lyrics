@@ -23,6 +23,8 @@ Berlaku untuk semua tugas di repo ini.
    - fitur atau perubahan perilaku → minor (`v1.x.0`)
    - breaking → major
    Config lama harus tetap kompatibel kecuali user minta sebaliknya.
+   Naikkan `version` di `Cargo.toml` ke nomor itu sebelum build; versi itu yang
+   tampil di menu dan dipakai cek pembaruan otomatis.
 3. Buat tag anotasi `vX.Y.Z`, push tag.
 4. Buat GitHub Release dengan `gh release create`:
    - asset: `D:\floating-lyrics\target\release\floating-lyrics.exe` dengan label `FloatingLyrics-vX.Y.Z-windows-x64.exe`
