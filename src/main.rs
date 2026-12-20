@@ -570,6 +570,32 @@ fn menu_row(ui: &mut egui::Ui, label: &str, hint: Option<(&str, Color32)>, dange
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+/// Baris status proses (cek/unduh update) dengan spinner berputar di kanan.
+fn menu_busy(ui: &mut egui::Ui, label: &str) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 27.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.text(
+        rect.left_center() + egui::vec2(12.0, 0.0),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.5),
+        FG,
+    );
+    let c = rect.right_center() - egui::vec2(16.0, 0.0);
+    let r = 5.5;
+    p.circle_stroke(c, r, egui::Stroke::new(1.5, MENU_LINE));
+    let a = ui.input(|i| i.time) as f32 * 5.0;
+    let pts: Vec<egui::Pos2> = (0..=12)
+        .map(|i| {
+            let t = a + i as f32 / 12.0 * std::f32::consts::PI * 1.4;
+            c + egui::vec2(t.cos(), t.sin()) * r
+        })
+        .collect();
+    p.add(egui::Shape::line(pts, egui::Stroke::new(1.8, MINT)));
+    ui.ctx().request_repaint_after(Duration::from_millis(33));
+}
+
 /// Baris info tanpa hover/klik, untuk label versi di kaki menu.
 fn menu_info(ui: &mut egui::Ui, text: &str) {
     let w = ui.available_width();
@@ -1048,6 +1074,9 @@ struct App {
     update_tx: Sender<update::Event>,
     update_rx: Receiver<update::Event>,
     update: UpdateState,
+    /// Cek pembaruan dipicu klik menu: hasilnya (termasuk "sudah terbaru")
+    /// diberi tahu lewat toast.
+    update_manual: bool,
     /// Nomor lookup lirik terakhir; fetch lama yang selesai terlambat tidak
     /// boleh menimpa hasil lagu yang sudah berganti.
     lookup_gen: Arc<AtomicU64>,
@@ -1167,7 +1196,7 @@ impl App {
         let (search_tx, search_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
         update::cleanup_old();
-        update::spawn_check(update_tx.clone(), ctx.clone());
+        update::spawn_check(update_tx.clone(), ctx.clone(), Duration::ZERO);
         let source = Arc::new(ArcSwap::from_pointee(cfg.source_app.clone()));
         let sessions = Arc::new(ArcSwap::from_pointee(Vec::new()));
         // Kunci auto-fit kosong saat startup: frame pertama langsung
@@ -1231,6 +1260,7 @@ impl App {
             update_tx,
             update_rx,
             update: UpdateState::Checking,
+            update_manual: false,
             lookup_gen: Arc::new(AtomicU64::new(0)),
             file_msg: None,
             drag_anchor: None,
@@ -4073,14 +4103,18 @@ impl App {
                                     );
                                 }
                             }
-                            UpdateState::Downloading => {
-                                menu_row(ui, "Mengunduh update…", None, false);
-                            }
+                            UpdateState::Downloading => menu_busy(ui, "Mengunduh update…"),
+                            UpdateState::Checking => menu_busy(ui, "Mengecek pembaruan…"),
                             _ => {
                                 let cur = format!("v{}", update::VERSION);
                                 if menu_row(ui, "Cek pembaruan", Some((&cur, DIM)), false) {
                                     self.update = UpdateState::Checking;
-                                    update::spawn_check(self.update_tx.clone(), ctx.clone());
+                                    self.update_manual = true;
+                                    update::spawn_check(
+                                        self.update_tx.clone(),
+                                        ctx.clone(),
+                                        Duration::from_millis(800),
+                                    );
                                 }
                             }
                         }
@@ -4211,15 +4245,39 @@ impl eframe::App for App {
         }
         while let Ok(ev) = self.update_rx.try_recv() {
             match ev {
-                update::Event::Checked(Ok(Some(rel))) => {
-                    self.toast = Some((
-                        format!("Versi v{} tersedia — buka menu", rel.version),
-                        Instant::now(),
-                        4.0,
-                    ));
-                    self.update = UpdateState::Available(rel);
+                update::Event::Checked(res) => {
+                    let manual = std::mem::take(&mut self.update_manual);
+                    match res {
+                        Ok(Some(rel)) => {
+                            self.toast = Some((
+                                format!("Versi v{} tersedia — buka menu", rel.version),
+                                Instant::now(),
+                                4.0,
+                            ));
+                            self.update = UpdateState::Available(rel);
+                        }
+                        Ok(None) => {
+                            self.update = UpdateState::Idle;
+                            if manual {
+                                self.toast = Some((
+                                    format!("Sudah versi terbaru (v{})", update::VERSION),
+                                    Instant::now(),
+                                    4.0,
+                                ));
+                            }
+                        }
+                        Err(_) => {
+                            self.update = UpdateState::Failed;
+                            if manual {
+                                self.toast = Some((
+                                    "Gagal cek pembaruan".into(),
+                                    Instant::now(),
+                                    4.0,
+                                ));
+                            }
+                        }
+                    }
                 }
-                update::Event::Checked(_) => self.update = UpdateState::Idle,
                 update::Event::Downloaded(Ok(path)) => match update::apply(&path) {
                     Ok(()) => self.quit = true,
                     Err(e) => {

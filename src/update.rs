@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ureq::ResponseExt;
 
@@ -186,9 +186,13 @@ fn remove_locked(path: &Path) {
     }
 }
 
-pub fn spawn_check(tx: Sender<Event>, ctx: egui::Context) {
+/// `min_wait` menahan hasil minimal selama itu supaya animasi cek manual
+/// sempat terlihat walau jaringan cepat.
+pub fn spawn_check(tx: Sender<Event>, ctx: egui::Context, min_wait: Duration) {
     std::thread::spawn(move || {
+        let t = Instant::now();
         let r = check();
+        std::thread::sleep(min_wait.saturating_sub(t.elapsed()));
         let _ = tx.send(Event::Checked(r));
         ctx.request_repaint();
     });
