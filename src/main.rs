@@ -3726,9 +3726,12 @@ impl App {
         };
         self.menu_frames = self.menu_frames.saturating_add(1);
 
+        // monitor_size dari eframe di mesin ini dalam piksel fisik, sedangkan
+        // posisi/ukuran viewport dalam point; samakan satuannya.
+        let ppp = ctx.pixels_per_point();
         let mon = ctx
             .input(|i| i.viewport().monitor_size)
-            .unwrap_or(egui::vec2(1920.0, 1080.0));
+            .map_or(egui::vec2(1920.0, 1080.0), |m| m / ppp);
         let h = self.menu_h.max(120.0).min((mon.y - 40.0).max(240.0));
         // Menu dibuka sedikit ke kanan-bawah kursor supaya tidak menutupi
         // tombol yang baru diklik; kalau mepet tepi kanan layar, dibuka ke
@@ -3756,6 +3759,16 @@ impl App {
                 .with_always_on_top()
                 .with_resizable(false),
             |ui, _class| {
+                // Tinggi menu baru diketahui setelah frame pertama; geser ulang
+                // window ke posisi yang sudah dijepit layar memakai tinggi baru.
+                if self.menu_frames > 1 {
+                    let target = egui::pos2(x, y);
+                    let cur = ui.input(|i| i.viewport().outer_rect).map(|r| r.min);
+                    if cur.is_none_or(|c| (c - target).length() > 1.0) {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::OuterPosition(target));
+                    }
+                }
                 ui.ctx().set_visuals(egui::Visuals::dark());
                 // Klik di luar menu (window lain aktif) menutup menu. Dua frame
                 // pertama belum tentu sudah fokus, jadi jangan langsung tutup.
@@ -4079,9 +4092,10 @@ impl App {
                         }
                         menu_info(ui, &format!("Floating Lyrics v{}", update::VERSION));
                             });
-                        // Window pas dengan isi: hasil ukuran disimpan untuk
-                        // frame berikutnya lewat variabel luar.
-                        content_h = inner.inner_rect.height() + 16.0;
+                        // Window pas dengan isi: tinggi konten penuh (bukan
+                        // tinggi viewport yang terpotong max_height), supaya
+                        // menu membesar sampai batas layar.
+                        content_h = inner.content_size.y + 16.0;
                     });
             },
         );

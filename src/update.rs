@@ -115,8 +115,11 @@ pub fn download(rel: &Release) -> Result<PathBuf, String> {
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
+    // Batas bawaan `read_to_vec` 10 MB, lebih kecil dari exe rilis.
     let bytes = resp
         .into_body()
+        .with_config()
+        .limit(100 * 1024 * 1024)
         .read_to_vec()
         .map_err(|e| format!("baca unduhan: {e}"))?;
     if want > 0 && bytes.len() as u64 != want {
@@ -164,10 +167,22 @@ pub fn apply(new_exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Hapus exe lama sisa pembaruan sebelumnya (best effort).
+/// Hapus exe lama sisa pembaruan sebelumnya (best effort). Proses lama masih
+/// memegang berkasnya beberapa saat setelah versi baru dijalankan, jadi coba
+/// ulang sebentar di latar belakang.
 pub fn cleanup_old() {
     if let Ok(current) = std::env::current_exe() {
-        let _ = std::fs::remove_file(old_path(&current));
+        let old = old_path(&current);
+        std::thread::spawn(move || remove_locked(&old));
+    }
+}
+
+fn remove_locked(path: &Path) {
+    for _ in 0..20 {
+        if !path.exists() || std::fs::remove_file(path).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -219,6 +234,27 @@ mod tests {
             asset_url("1.2.0"),
             "https://github.com/awalhadi006/floating-lyrics/releases/download/v1.2.0/FloatingLyrics-v1.2.0-windows-x64.exe"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_locked_waits_until_file_closes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_dir("remove-locked");
+        let p = dir.join("app.old.exe");
+        std::fs::write(&p, b"lama").unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&p)
+            .unwrap();
+        let p2 = p.clone();
+        let t = std::thread::spawn(move || remove_locked(&p2));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(p.exists());
+        drop(held);
+        t.join().unwrap();
+        assert!(!p.exists());
     }
 
     #[test]
