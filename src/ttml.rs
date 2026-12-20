@@ -139,26 +139,26 @@ pub fn parse_ttml(src: &str) -> Lyrics {
         // meneruskan isinya.
         let mut words: Vec<Word> = Vec::new();
         let mut carry = String::new();
-        let mut cur: Option<(Duration, String)> = None;
+        let mut cur: Option<(Duration, Option<Duration>, String)> = None;
         let mut roman: Option<String> = None;
         let mut j = 0usize;
         while let Some(lt) = body[j..].find('<') {
             let pre = &body[j..j + lt];
             match cur.as_mut() {
-                Some((_, t)) => t.push_str(pre),
+                Some((_, _, t)) => t.push_str(pre),
                 None => carry.push_str(pre),
             }
             let tag_start = j + lt;
             let rest = &body[tag_start..];
             if rest.starts_with("</span") {
-                if let Some((at, t)) = cur.take() {
+                if let Some((at, end, t)) = cur.take() {
                     if t.trim().is_empty() {
                         carry.push_str(&t);
                     } else {
                         // Span tertutup = kata utuh: tempel carry spasi yang
                         // menumpuk sebelum kata ini lalu simpan.
                         flush_carry(&mut carry, &mut cur, &mut words);
-                        words.push(Word { at, text: t });
+                        words.push(Word { at, end, text: t });
                     }
                 }
             } else if rest.starts_with("<span") {
@@ -181,16 +181,17 @@ pub fn parse_ttml(src: &str) -> Lyrics {
                     continue;
                 }
                 if let Some(b) = attr(tag, "begin").and_then(parse_ttml_time) {
-                    cur = Some((b, String::new()));
+                    let e = attr(tag, "end").and_then(parse_ttml_time);
+                    cur = Some((b, e, String::new()));
                 }
             }
             let Some(tgt) = body[tag_start..].find('>') else { break };
             j = tag_start + tgt + 1;
         }
-        if let Some((at, t)) = cur.take() {
+        if let Some((at, end, t)) = cur.take() {
             if !t.trim().is_empty() {
                 flush_carry(&mut carry, &mut None, &mut words);
-                words.push(Word { at, text: t });
+                words.push(Word { at, end, text: t });
             }
         }
         flush_carry(&mut carry, &mut None, &mut words);
@@ -206,11 +207,21 @@ pub fn parse_ttml(src: &str) -> Lyrics {
         } else {
             let t = unescape(&words.iter().map(|w| w.text.as_str()).collect::<String>());
             for w in &mut words {
-                *w = Word { at: w.at, text: unescape(&w.text) };
+                *w = Word {
+                    at: w.at,
+                    end: w.end,
+                    text: unescape(&w.text),
+                };
             }
             (t, words)
         };
-        out.push(Line { at: begin, text, words, roman });
+        out.push(Line {
+            at: begin,
+            end: attr(open_tag, "end").and_then(parse_ttml_time),
+            text,
+            words,
+            roman,
+        });
     }
     out.sort_by_key(|l| l.at);
     Lyrics {
@@ -223,7 +234,11 @@ pub fn parse_ttml(src: &str) -> Lyrics {
 /// menempel di kata sebelumnya; teks sungguhan diteruskan apa adanya.
 /// Carry spasi juga menempel di span TERTUTUP terakhir (boidu memisahkan
 /// kata dengan spasi di luar span, jadi "Ku|per|gi" + " " = "Kupergi ").
-fn flush_carry(carry: &mut String, open: &mut Option<(Duration, String)>, words: &mut [Word]) {
+fn flush_carry(
+    carry: &mut String,
+    open: &mut Option<(Duration, Option<Duration>, String)>,
+    words: &mut [Word],
+) {
     if carry.is_empty() {
         return;
     }
@@ -238,7 +253,7 @@ fn flush_carry(carry: &mut String, open: &mut Option<(Duration, String)>, words:
     // menaruh spasi SETELAH kata selesai, jadi cukup tempel di kata terakhir.
     if let Some(last) = words.last_mut() {
         last.text.push_str(&piece);
-    } else if let Some((_, t)) = open.as_mut() {
+    } else if let Some((_, _, t)) = open.as_mut() {
         t.push_str(&piece);
     }
 }
@@ -258,6 +273,26 @@ fn parse_time_val(v: &Value) -> Option<u64> {
         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))?;
     let ms = if f < 500.0 { f * 1000.0 } else { f };
     (ms.is_finite() && ms >= 0.0).then(|| ms as u64)
+}
+
+/// Waktu selesai entri KPOE: `end`/`endTime`, atau `duration` (durasi pendek
+/// < 30 dianggap detik, selebihnya milidetik).
+fn kpoe_end(obj: &Value, start: u64) -> Option<u64> {
+    if let Some(e) = obj
+        .get("endTime")
+        .or_else(|| obj.get("end"))
+        .and_then(parse_time_val)
+    {
+        return Some(e);
+    }
+    let f = obj
+        .get("duration")
+        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))?;
+    if !f.is_finite() || f < 0.0 {
+        return None;
+    }
+    let ms = if f < 30.0 { f * 1000.0 } else { f };
+    Some(start + ms as u64)
 }
 
 /// Array KPOE (`{time, text, syllabus: [{time, text}]}`) -> string TTML.
@@ -294,24 +329,42 @@ pub fn kpoe_to_ttml(arr: &[Value]) -> Option<String> {
                         .or_else(|| syl.get("start"))
                         .and_then(parse_time_val)
                         .unwrap_or(start);
+                    let end = kpoe_end(syl, b)
+                        .map(|e| format!(" end=\"{}\"", ms_to_time(e)))
+                        .unwrap_or_default();
                     Some(format!(
-                        "<span begin=\"{}\">{}</span>",
+                        "<span begin=\"{}\"{}>{}</span>",
                         ms_to_time(b),
+                        end,
                         esc(t)
                     ))
                 })
                 .collect(),
             None => (!text.trim().is_empty())
-                .then(|| format!("<span begin=\"{}\">{}</span>", ms_to_time(start), esc(text)))
+                .then(|| {
+                    let end = kpoe_end(item, start)
+                        .map(|e| format!(" end=\"{}\"", ms_to_time(e)))
+                        .unwrap_or_default();
+                    format!(
+                        "<span begin=\"{}\"{}>{}</span>",
+                        ms_to_time(start),
+                        end,
+                        esc(text)
+                    )
+                })
                 .into_iter()
                 .collect(),
         };
         if spans.is_empty() {
             continue;
         }
+        let end = kpoe_end(item, start)
+            .map(|e| format!(" end=\"{}\"", ms_to_time(e)))
+            .unwrap_or_default();
         body.push_str(&format!(
-            "<p begin=\"{}\">{}</p>",
+            "<p begin=\"{}\"{}>{}</p>",
             ms_to_time(start),
+            end,
             spans.join("")
         ));
     }
@@ -415,7 +468,7 @@ mod tests {
         let arr = serde_json::from_str::<Vec<Value>>(
             r#"[{"time":10000,"duration":2000,"text":"こんにちは",
                  "syllabus":[{"time":10000,"text":"こん"},
-                             {"time":10500,"text":"に"},
+                             {"time":10500,"duration":300,"text":"に"},
                              {"time":11000,"text":"ちは"}]}]"#,
         )
         .unwrap();
@@ -425,6 +478,8 @@ mod tests {
         assert_eq!(l.lines[0].text, "こんにちは");
         assert_eq!(l.lines[0].words.len(), 3);
         assert_eq!(l.lines[0].words[2].at, Duration::from_millis(11_000));
+        assert_eq!(l.lines[0].end, Some(Duration::from_millis(12_000)));
+        assert_eq!(l.lines[0].words[1].end, Some(Duration::from_millis(10_800)));
     }
 
     #[test]
@@ -442,6 +497,18 @@ mod tests {
         // Span tunggal KPOE: satu kata selebar baris (karaoke bergerak sekali).
         assert_eq!(l.lines[0].words.len(), 1);
         assert_eq!(l.lines[0].words[0].text, "plain line");
+    }
+
+    #[test]
+    fn captures_word_and_line_end_times() {
+        let ttml = "<tt><body><div>\
+                    <p begin=\"00:01.000\" end=\"00:03.500\">\
+                    <span begin=\"00:01.000\" end=\"00:01.500\">di</span>\
+                    <span begin=\"00:01.500\" end=\"00:03.000\">mu</span></p>\
+                    </div></body></tt>";
+        let l = parse_ttml(ttml);
+        assert_eq!(l.lines[0].end, Some(Duration::from_millis(3_500)));
+        assert_eq!(l.lines[0].words[1].end, Some(Duration::from_millis(3_000)));
     }
 
     #[test]

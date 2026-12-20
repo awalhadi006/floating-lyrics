@@ -10,12 +10,16 @@ const UA: &str = "FloatingLyrics/0.1 (local desktop app)";
 pub struct Word {
     /// Waktu mulai kata (absolute, sudah termasuk offset).
     pub at: Duration,
+    /// Waktu selesai kata dari provider (akhir nada), bila ada.
+    pub end: Option<Duration>,
     pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Line {
     pub at: Duration,
+    /// Waktu selesai baris dari provider (`<p end>`), bila ada.
+    pub end: Option<Duration>,
     pub text: String,
     /// Kata-kata dengan timestamp (TTML/KPOE). Kosong = line-sync saja.
     pub words: Vec<Word>,
@@ -69,8 +73,21 @@ impl Lyrics {
     /// ditampilkan sebagai titik-titik. Untuk baris terakhir, pakai jarak ke
     /// baris sebelumnya (dibatasi 3–10 dtk) supaya outro tidak membeku.
     pub fn line_end(&self, idx: usize) -> Option<Duration> {
+        let line = self.lines.get(idx)?;
+        // Waktu selesai sungguhan (akhir kata terakhir): nada panjang seperti
+        // "dirimuuu" tetap tampil sampai nadanya habis, baru jadi titik-titik.
+        let actual = self.lines[idx]
+            .words
+            .iter()
+            .filter_map(|w| w.end)
+            .max()
+            .filter(|e| *e > line.at)
+            .or(line.end.filter(|e| *e > line.at))
+            .map(|e| e + Duration::from_millis(500));
         if let Some(next) = self.lines.get(idx + 1) {
-            let line = self.lines.get(idx)?;
+            if let Some(end) = actual {
+                return Some(end.min(next.at));
+            }
             let est = match line.words.last() {
                 // Ada timestamp kata: akhir kata terakhir + ekor ~1,2 dtk.
                 Some(w) => w
@@ -86,6 +103,9 @@ impl Lyrics {
             } else {
                 next.at
             });
+        }
+        if actual.is_some() {
+            return actual;
         }
         let n = self.lines.len();
         if idx + 1 == n && n >= 2 {
@@ -150,6 +170,7 @@ pub fn parse_lrc(src: &str) -> Lyrics {
             let ms = (t.as_millis() as i64 + offset_ms).max(0) as u64;
             out.push(Line {
                 at: Duration::from_millis(ms),
+                end: None,
                 text: text.to_string(),
                 words: Vec::new(),
                 roman: None,
@@ -1340,6 +1361,42 @@ mod tests {
         // Jeda normal (5 dtk) tetap menunggu baris berikutnya.
         let short_gap = parse_lrc("[00:01.00] short\n[00:06.00] next\n");
         assert_eq!(short_gap.line_end(0), Some(Duration::from_secs(6)));
+    }
+
+    #[test]
+    fn line_end_waits_for_held_last_note_before_dots() {
+        // "dirimuuu": suku kata terakhir ditahan sampai 7,5 dtk, baris
+        // berikutnya baru di 12 dtk. Dulu baris dianggap selesai di ~3 dtk
+        // (titik muncul saat masih dinyanyikan); sekarang pakai `end` kata.
+        let l = parse_checked(
+            "<tt><body><div>\
+             <p begin=\"00:01.000\" end=\"00:08.500\">\
+             <span begin=\"00:01.000\" end=\"00:02.000\">di</span>\
+             <span begin=\"00:02.000\" end=\"00:05.500\">ri</span>\
+             <span begin=\"00:05.500\" end=\"00:07.500\">mu</span></p>\
+             <p begin=\"00:12.000\"><span begin=\"00:12.000\">next</span></p>\
+             </div></body></tt>",
+        )
+        .unwrap();
+        assert_eq!(l.line_end(0), Some(Duration::from_millis(8_000)));
+        // Tanpa `end` kata (lane-sync), perilaku lama tetap: jeda panjang
+        // pakai perkiraan, jeda biasa menunggu awal baris berikutnya.
+        let plain = parse_lrc("[00:01.00] short\n[00:21.00] next\n");
+        assert_eq!(plain.line_end(0), Some(Duration::from_millis(4_250)));
+    }
+
+    #[test]
+    fn line_end_clamps_provider_end_to_next_line() {
+        let l = parse_checked(
+            "<tt><body><div>\
+             <p begin=\"00:01.000\"><span begin=\"00:01.000\" end=\"00:03.000\">a</span></p>\
+             <p begin=\"00:03.000\"><span begin=\"00:03.000\" end=\"00:04.000\">b</span></p>\
+             </div></body></tt>",
+        )
+        .unwrap();
+        // 3,0 dtk + ekor 0,5 dtk melewati baris berikutnya -> potong di 3,0.
+        assert_eq!(l.line_end(0), Some(Duration::from_secs(3)));
+        assert_eq!(l.line_end(1), Some(Duration::from_millis(4_500)));
     }
 
     #[test]

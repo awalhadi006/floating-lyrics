@@ -3844,7 +3844,16 @@ impl App {
         match (loaded, cur_idx) {
             (Some(l), Some(i)) if !line_ended => {
                 active_words = l.lines.get(i).map(|ln| ln.words.as_slice());
+                // Ada jeda setelah baris ini? Jangan pratinjau baris berikutnya
+                // di bawahnya; tunggu sampai barisnya benar-benar mulai supaya
+                // tidak tampil berdampingan dengan titik-titik.
+                let gap_after = l.lines.get(i + 1).is_some_and(|next| {
+                    l.line_end(i).is_some_and(|end| end < next.at)
+                });
                 for (slot, text) in want.iter_mut().enumerate() {
+                    if slot > CENTER && gap_after {
+                        continue;
+                    }
                     let j = i as isize + slot as isize - CENTER as isize;
                     if j >= 0 {
                         if let Some(line) = l.lines.get(j as usize) {
