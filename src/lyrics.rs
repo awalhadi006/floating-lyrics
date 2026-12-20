@@ -82,11 +82,16 @@ impl Lyrics {
             .filter_map(|w| w.end)
             .max()
             .filter(|e| *e > line.at)
-            .or(line.end.filter(|e| *e > line.at))
-            .map(|e| e + Duration::from_millis(500));
+            .or(line.end.filter(|e| *e > line.at));
         if let Some(next) = self.lines.get(idx + 1) {
             if let Some(end) = actual {
-                return Some(end.min(next.at));
+                // Jeda pendek (2–4 dtk) bukan jeda instrumental: baris tetap
+                // tampil sampai baris berikutnya, titik hanya untuk jeda panjang.
+                return Some(if next.at.saturating_sub(end) > DOTS_MIN_GAP {
+                    (end + DOTS_TAIL).min(next.at)
+                } else {
+                    next.at
+                });
             }
             let est = match line.words.last() {
                 // Ada timestamp kata: akhir kata terakhir + ekor ~1,2 dtk.
@@ -98,14 +103,14 @@ impl Lyrics {
                 None => est_line_len(&line.text),
             };
             let gap = next.at.saturating_sub(line.at);
-            return Some(if gap > est + Duration::from_secs(3) {
+            return Some(if gap > est + DOTS_MIN_GAP {
                 line.at + est
             } else {
                 next.at
             });
         }
         if actual.is_some() {
-            return actual;
+            return actual.map(|e| e + DOTS_TAIL);
         }
         let n = self.lines.len();
         if idx + 1 == n && n >= 2 {
@@ -118,6 +123,12 @@ impl Lyrics {
         None
     }
 }
+
+/// Ekor setelah nada terakhir sebelum titik-titik muncul (napas/jeda pendek).
+const DOTS_TAIL: Duration = Duration::from_millis(1500);
+/// Jeda setelah nada terakhir harus lebih panjang dari ini baru dianggap jeda
+/// instrumental yang menampilkan titik-titik.
+const DOTS_MIN_GAP: Duration = Duration::from_secs(5);
 
 /// Perkiraan lama satu baris dinyanyikan dari jumlah karakter non-spasi:
 /// 1,5 dtk + 0,35 dtk/karakter, dibatasi 3–10 dtk.
@@ -1366,7 +1377,7 @@ mod tests {
     #[test]
     fn line_end_waits_for_held_last_note_before_dots() {
         // "dirimuuu": suku kata terakhir ditahan sampai 7,5 dtk, baris
-        // berikutnya baru di 12 dtk. Dulu baris dianggap selesai di ~3 dtk
+        // berikutnya baru di 14 dtk. Dulu baris dianggap selesai di ~3 dtk
         // (titik muncul saat masih dinyanyikan); sekarang pakai `end` kata.
         let l = parse_checked(
             "<tt><body><div>\
@@ -1374,12 +1385,22 @@ mod tests {
              <span begin=\"00:01.000\" end=\"00:02.000\">di</span>\
              <span begin=\"00:02.000\" end=\"00:05.500\">ri</span>\
              <span begin=\"00:05.500\" end=\"00:07.500\">mu</span></p>\
-             <p begin=\"00:12.000\"><span begin=\"00:12.000\">next</span></p>\
+             <p begin=\"00:14.000\"><span begin=\"00:14.000\">next</span></p>\
              </div></body></tt>",
         )
         .unwrap();
-        assert_eq!(l.line_end(0), Some(Duration::from_millis(8_000)));
-        // Tanpa `end` kata (lane-sync), perilaku lama tetap: jeda panjang
+        assert_eq!(l.line_end(0), Some(Duration::from_millis(9_000)));
+        // Jeda pendek (2–4 dtk) tidak memunculkan titik: baris tetap tampil
+        // sampai baris berikutnya mulai.
+        let short = parse_checked(
+            "<tt><body><div>\
+             <p begin=\"00:01.000\"><span begin=\"00:01.000\" end=\"00:07.500\">mu</span></p>\
+             <p begin=\"00:11.500\"><span begin=\"00:11.500\">next</span></p>\
+             </div></body></tt>",
+        )
+        .unwrap();
+        assert_eq!(short.line_end(0), Some(Duration::from_millis(11_500)));
+        // Tanpa `end` kata (line-sync), perilaku lama tetap: jeda panjang
         // pakai perkiraan, jeda biasa menunggu awal baris berikutnya.
         let plain = parse_lrc("[00:01.00] short\n[00:21.00] next\n");
         assert_eq!(plain.line_end(0), Some(Duration::from_millis(4_250)));
@@ -1394,9 +1415,9 @@ mod tests {
              </div></body></tt>",
         )
         .unwrap();
-        // 3,0 dtk + ekor 0,5 dtk melewati baris berikutnya -> potong di 3,0.
+        // 3,0 dtk + ekor 1,5 dtk melewati baris berikutnya -> potong di 3,0.
         assert_eq!(l.line_end(0), Some(Duration::from_secs(3)));
-        assert_eq!(l.line_end(1), Some(Duration::from_millis(4_500)));
+        assert_eq!(l.line_end(1), Some(Duration::from_millis(5_500)));
     }
 
     #[test]
