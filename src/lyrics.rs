@@ -1,8 +1,8 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const UA: &str = "FloatingLyrics/0.1 (local desktop app)";
 
@@ -437,15 +437,90 @@ fn fnv1a(s: &str) -> u64 {
     h
 }
 
-pub fn cache_path(key: &TrackKey) -> PathBuf {
+fn data_base() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
     base.join("floating-lyrics")
-        .join("cache")
-        // v2: sumber berprioritas; cache lama (LRCLIB polos tanpa back-vocal)
-        // tidak dipakai lagi.
-        .join(format!("{:016x}.lrc", fnv1a(&format!("v2|{}", key.strkey()))))
+}
+
+fn cache_dir() -> PathBuf {
+    data_base().join("cache")
+}
+
+fn manual_dir() -> PathBuf {
+    data_base().join("manual")
+}
+
+fn draft_dir() -> PathBuf {
+    data_base().join("drafts")
+}
+
+/// Identitas lagu stabil untuk lirik manual & draft (tanpa album/durasi).
+fn stable_id(key: &TrackKey) -> String {
+    format!("{}|{}", key.title.to_lowercase(), key.artist.to_lowercase())
+}
+
+fn cache_path_in(dir: &Path, key: &TrackKey) -> PathBuf {
+    dir.join(format!(
+        "{:016x}.lrc",
+        fnv1a(&format!("v2|{}", key.strkey()))
+    ))
+}
+
+pub fn cache_path(key: &TrackKey) -> PathBuf {
+    // v2: sumber berprioritas; cache lama (LRCLIB polos tanpa back-vocal)
+    // tidak dipakai lagi.
+    cache_path_in(&cache_dir(), key)
+}
+
+fn manual_path_in(dir: &Path, key: &TrackKey) -> PathBuf {
+    dir.join(format!(
+        "{:016x}.lrc",
+        fnv1a(&format!("manual|{}", stable_id(key)))
+    ))
+}
+
+pub fn manual_path(key: &TrackKey) -> PathBuf {
+    manual_path_in(&manual_dir(), key)
+}
+
+fn draft_path_in(dir: &Path, key: &TrackKey) -> PathBuf {
+    dir.join(format!(
+        "{:016x}.json",
+        fnv1a(&format!("draft|{}", stable_id(key)))
+    ))
+}
+
+fn store_at(path: &Path, lrc: &str, source: &str) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, lrc);
+    if !source.is_empty() {
+        let _ = std::fs::write(path.with_extension("src"), source);
+    }
+}
+
+fn read_at(path: &Path) -> Option<(String, Option<String>)> {
+    let lrc = std::fs::read_to_string(path).ok()?;
+    let src = std::fs::read_to_string(path.with_extension("src"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Some((lrc, src))
+}
+
+fn lookup_stored(path: &Path, default_source: &str) -> Option<Lookup> {
+    let (cached, src) = read_at(path)?;
+    let mut l = parse_checked(&cached)?;
+    l.source = src.unwrap_or_else(|| default_source.into());
+    Some(Lookup::Found(l))
+}
+
+fn local_lookup(key: &TrackKey, manual: &Path, cache: &Path) -> Option<Lookup> {
+    lookup_stored(&manual_path_in(manual, key), "Manual")
+        .or_else(|| lookup_stored(&cache_path_in(cache, key), "Cache"))
 }
 
 fn enc(s: &str) -> String {
@@ -495,24 +570,32 @@ fn request(agent: &ureq::Agent, url: &str) -> Option<(u16, String)> {
 }
 
 fn store_cache(key: &TrackKey, lrc: &str, source: &str) {
-    let path = cache_path(key);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(&path, lrc);
-    if !source.is_empty() {
-        let _ = std::fs::write(path.with_extension("src"), source);
-    }
+    store_at(&cache_path(key), lrc, source);
 }
 
-fn read_cache(key: &TrackKey) -> Option<(String, Option<String>)> {
-    let path = cache_path(key);
-    let lrc = std::fs::read_to_string(&path).ok()?;
-    let src = std::fs::read_to_string(path.with_extension("src"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    Some((lrc, src))
+fn save_manual_in(dir: &Path, key: &TrackKey, lrc: &str, source: &str) {
+    store_at(&manual_path_in(dir, key), lrc, source);
+}
+
+/// Simpan lirik manual; lookup selalu memeriksa manual sebelum cache otomatis.
+pub fn save_manual(key: &TrackKey, lrc: &str, source: &str) {
+    save_manual_in(&manual_dir(), key, lrc, source);
+}
+
+pub fn manual_exists(key: &TrackKey) -> bool {
+    manual_path(key).is_file()
+}
+
+fn clear_manual_in(dir: &Path, key: &TrackKey) -> bool {
+    let path = manual_path_in(dir, key);
+    let removed = std::fs::remove_file(&path).is_ok();
+    let _ = std::fs::remove_file(path.with_extension("src"));
+    removed
+}
+
+/// Hapus lirik manual lagu ini saja; cache otomatis dibiarkan.
+pub fn clear_manual(key: &TrackKey) -> bool {
+    clear_manual_in(&manual_dir(), key)
 }
 
 /// Respons `/api/get`: satu record (atau 404). Mengembalikan state plus teks
@@ -893,11 +976,8 @@ fn collect_best_idx(
 }
 
 pub fn fetch_lyrics(key: &TrackKey) -> Lookup {
-    if let Some((cached, src)) = read_cache(key) {
-        if let Some(mut l) = parse_checked(&cached) {
-            l.source = src.unwrap_or_else(|| "Cache".into());
-            return Lookup::Found(l);
-        }
+    if let Some(found) = local_lookup(key, &manual_dir(), &cache_dir()) {
+        return found;
     }
 
     let (reached, hit) = race_providers(key);
@@ -999,18 +1079,6 @@ pub fn fetch_amll_id(id: &str) -> Lookup {
     }
 }
 
-/// Simpan lirik pilihan manual sebagai cache lagu ini (dipakai lagi nanti).
-pub fn save_lrc(key: &TrackKey, lrc: &str, source: &str) {
-    store_cache(key, lrc, source);
-}
-
-fn cache_dir() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    base.join("floating-lyrics").join("cache")
-}
-
 /// (jumlah file, total byte) cache lirik di disk.
 pub fn cache_stats() -> (usize, u64) {
     let Ok(entries) = std::fs::read_dir(cache_dir()) else {
@@ -1023,9 +1091,8 @@ pub fn cache_stats() -> (usize, u64) {
         .fold((0, 0), |(n, b), m| (n + 1, b + m.len()))
 }
 
-/// Hapus semua file cache lirik; balikan jumlah file yang terhapus.
-pub fn clear_cache() -> usize {
-    let Ok(entries) = std::fs::read_dir(cache_dir()) else {
+fn clear_dir(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
     let files: Vec<_> = entries
@@ -1040,6 +1107,73 @@ pub fn clear_cache() -> usize {
         }
     }
     removed
+}
+
+/// Hapus semua file cache lirik otomatis; lirik manual tidak tersentuh.
+pub fn clear_cache() -> usize {
+    clear_dir(&cache_dir())
+}
+
+const DRAFT_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+#[derive(Serialize, Deserialize)]
+struct Draft {
+    updated_at: u64,
+    text: String,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn save_draft_at(dir: &Path, key: &TrackKey, text: &str, now_ms: u64) {
+    let path = draft_path_in(dir, key);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let draft = Draft {
+        updated_at: now_ms,
+        text: text.to_string(),
+    };
+    if let Ok(json) = serde_json::to_string(&draft) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn load_draft_at(dir: &Path, key: &TrackKey, now_ms: u64) -> Option<String> {
+    let path = draft_path_in(dir, key);
+    let json = std::fs::read_to_string(&path).ok()?;
+    let draft: Draft = match serde_json::from_str(&json) {
+        Ok(d) => d,
+        Err(_) => {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+    };
+    if now_ms.saturating_sub(draft.updated_at) > DRAFT_TTL_MS {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(draft.text)
+}
+
+fn clear_draft_at(dir: &Path, key: &TrackKey) {
+    let _ = std::fs::remove_file(draft_path_in(dir, key));
+}
+
+pub fn save_draft(key: &TrackKey, text: &str) {
+    save_draft_at(&draft_dir(), key, text, now_ms());
+}
+
+pub fn load_draft(key: &TrackKey) -> Option<String> {
+    load_draft_at(&draft_dir(), key, now_ms())
+}
+
+pub fn clear_draft(key: &TrackKey) {
+    clear_draft_at(&draft_dir(), key);
 }
 
 /// Ambil ulang lirik dari satu sumber saja (pilihan manual), lalu simpan ke
@@ -1065,6 +1199,90 @@ pub fn fetch_from(name: &str, key: &TrackKey) -> Lookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fl-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_key(title: &str) -> TrackKey {
+        TrackKey {
+            title: title.into(),
+            artist: "Artis".into(),
+            album: String::new(),
+            duration_s: Some(200),
+        }
+    }
+
+    #[test]
+    fn manual_wins_over_auto_cache() {
+        let root = test_dir("manual-wins");
+        let manual = root.join("manual");
+        let cache = root.join("cache");
+        let key = test_key("Butterfly");
+        store_at(&cache_path_in(&cache, &key), "[00:01.00] otomatis", "LRCLIB");
+        save_manual_in(&manual, &key, "[00:01.00] manual", "Manual");
+
+        match local_lookup(&key, &manual, &cache).expect("harus menemukan lirik") {
+            Lookup::Found(l) => {
+                assert_eq!(l.lines[0].text, "manual");
+                assert_eq!(l.source, "Manual");
+            }
+            _ => panic!("harus Found"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_cache_keeps_manual_and_manual_can_be_removed() {
+        let root = test_dir("clear-cache");
+        let manual = root.join("manual");
+        let cache = root.join("cache");
+        let key = test_key("Butterfly");
+        store_at(&cache_path_in(&cache, &key), "[00:01.00] otomatis", "LRCLIB");
+        save_manual_in(&manual, &key, "[00:01.00] manual", "Manual");
+
+        assert_eq!(clear_dir(&cache), 2);
+        assert!(read_at(&cache_path_in(&cache, &key)).is_none());
+        assert!(read_at(&manual_path_in(&manual, &key)).is_some());
+
+        assert!(clear_manual_in(&manual, &key));
+        assert!(!manual_path_in(&manual, &key).exists());
+        assert!(!clear_manual_in(&manual, &key));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn draft_roundtrips_and_expires_after_seven_days() {
+        let root = test_dir("draft");
+        let key = test_key("Draft");
+        assert_eq!(load_draft_at(&root, &key, 10), None);
+
+        save_draft_at(&root, &key, "[00:01.00] halo", 1_000);
+        assert_eq!(
+            load_draft_at(&root, &key, 2_000).as_deref(),
+            Some("[00:01.00] halo")
+        );
+
+        save_draft_at(&root, &key, "[00:02.00] baru", 3_000);
+        assert_eq!(
+            load_draft_at(&root, &key, 4_000).as_deref(),
+            Some("[00:02.00] baru")
+        );
+        assert_eq!(
+            load_draft_at(&root, &key, 3_000 + DRAFT_TTL_MS).as_deref(),
+            Some("[00:02.00] baru")
+        );
+        assert_eq!(load_draft_at(&root, &key, 3_000 + DRAFT_TTL_MS + 1), None);
+        assert!(!draft_path_in(&root, &key).exists());
+
+        save_draft_at(&root, &key, "x", 10);
+        clear_draft_at(&root, &key);
+        assert_eq!(load_draft_at(&root, &key, 11), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn parses_centiseconds_and_millis() {
