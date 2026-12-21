@@ -68,10 +68,10 @@ impl Lyrics {
     }
 
     /// Perkiraan waktu baris `idx` berhenti ditampilkan: awal baris berikutnya,
-    /// kecuali ada jeda hening panjang (lebih dari 5 dtk) sebelum baris
-    /// berikutnya — maka baris dianggap selesai lebih awal dan sisa jeda
-    /// ditampilkan sebagai titik-titik. Untuk baris terakhir, pakai jarak ke
-    /// baris sebelumnya (dibatasi 3–10 dtk) supaya outro tidak membeku.
+    /// kecuali sisa jeda setelah baris selesai dinyanyikan cukup panjang
+    /// (titik-titik akan tampil 3 dtk atau lebih) — baru baris diganti
+    /// titik-titik. Untuk baris terakhir, pakai jarak ke baris sebelumnya
+    /// (dibatasi 3–10 dtk) supaya outro tidak membeku.
     pub fn line_end(&self, idx: usize) -> Option<Duration> {
         let line = self.lines.get(idx)?;
         // Waktu selesai sungguhan (akhir kata terakhir): nada panjang seperti
@@ -85,10 +85,11 @@ impl Lyrics {
             .or(line.end.filter(|e| *e > line.at));
         if let Some(next) = self.lines.get(idx + 1) {
             if let Some(end) = actual {
-                // Titik hanya untuk jeda hening panjang; jeda 2–4 dtk tetap
-                // menampilkan baris sampai baris berikutnya mulai.
-                return Some(if next.at.saturating_sub(end) > DOTS_GAP {
-                    (end + TAIL).min(next.at)
+                // Titik hanya kalau akan tampil >= 3 dtk; kalau cuma 1–2 dtk,
+                // baris tetap dipertahankan sampai baris berikutnya mulai.
+                let start = end + TAIL;
+                return Some(if next.at.saturating_sub(start) >= DOTS_MIN {
+                    start.min(next.at)
                 } else {
                     next.at
                 });
@@ -103,7 +104,7 @@ impl Lyrics {
                 None => est_line_len(&line.text),
             };
             let gap = next.at.saturating_sub(line.at);
-            return Some(if gap > est + DOTS_GAP {
+            return Some(if gap.saturating_sub(est) >= DOTS_MIN {
                 line.at + est
             } else {
                 next.at
@@ -124,9 +125,9 @@ impl Lyrics {
     }
 }
 
-/// Jeda hening minimal sebelum titik-titik menggantikan baris. Jeda pendek
-/// (mis. 2–4 dtk antar baris) tetap menampilkan barisnya, bukan titik.
-const DOTS_GAP: Duration = Duration::from_secs(5);
+/// Lama tampil minimal titik-titik supaya baris pendek < 3 dtk tidak diganti
+/// titik-titik; baris tetap tampil sampai baris berikutnya mulai.
+const DOTS_MIN: Duration = Duration::from_secs(3);
 /// Ekor napas setelah nada terakhir sebelum titik muncul.
 const TAIL: Duration = Duration::from_millis(500);
 
@@ -1390,8 +1391,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(l.line_end(0), Some(Duration::from_millis(8_000)));
-        // Jeda hening 2–4 dtk bukan alasan menampilkan titik: baris tetap
-        // tampil sampai baris berikutnya mulai.
+        // Titik yang cuma akan tampil 2,5 dtk (< 3 dtk) tidak ditampilkan:
+        // baris tetap tampil sampai baris berikutnya mulai.
         let short_gap = parse_checked(
             "<tt><body><div>\
              <p begin=\"00:01.000\"><span begin=\"00:01.000\" end=\"00:03.000\">a</span></p>\
@@ -1400,6 +1401,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(short_gap.line_end(0), Some(Duration::from_secs(6)));
+        // Pas 3 dtk titik boleh tampil (batasnya >= 3 dtk).
+        let exactly = parse_checked(
+            "<tt><body><div>\
+             <p begin=\"00:01.000\"><span begin=\"00:01.000\" end=\"00:03.000\">a</span></p>\
+             <p begin=\"00:06.500\"><span begin=\"00:06.500\">b</span></p>\
+             </div></body></tt>",
+        )
+        .unwrap();
+        assert_eq!(exactly.line_end(0), Some(Duration::from_millis(3_500)));
         // Tanpa `end` kata (lane-sync), jeda panjang tetap pakai perkiraan.
         let plain = parse_lrc("[00:01.00] short\n[00:21.00] next\n");
         assert_eq!(plain.line_end(0), Some(Duration::from_millis(4_250)));
