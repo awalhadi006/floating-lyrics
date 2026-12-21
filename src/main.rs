@@ -710,6 +710,17 @@ fn compact_for(prev: Option<bool>, needed: f32, avail: f32) -> bool {
     }
 }
 
+/// Titik-titik jeda hanya untuk lagu yang liriknya sudah termuat; saat lirik
+/// belum ada, area tengah menampilkan status, bukan animasi jeda.
+fn show_idle_dots(loaded: bool, has_track: bool, cur_idx: Option<usize>, line_ended: bool) -> bool {
+    loaded && has_track && (cur_idx.is_none() || line_ended)
+}
+
+/// Opacity teks "Lirik tidak ditemukan" saat idle: timbul-hilang halus, periode 2,4 dtk.
+fn missing_pulse(t: f32) -> f32 {
+    0.35 + 0.65 * (0.5 + 0.5 * (t * std::f32::consts::TAU / 2.4).cos())
+}
+
 fn fade(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * a.clamp(0.0, 1.0)) as u8)
 }
@@ -3887,7 +3898,12 @@ impl App {
             (Some(l), Some(i)) => l.line_end(i).is_some_and(|end| pos > end),
             _ => false,
         };
-        let show_dots = self.snap.has_track() && (cur_idx.is_none() || line_ended);
+        let show_dots = show_idle_dots(
+            loaded.is_some(),
+            self.snap.has_track(),
+            cur_idx,
+            line_ended,
+        );
         let mut active_words: Option<&[Word]> = None;
         let mut want: [String; SLOTS] = std::array::from_fn(|_| String::new());
         let mut want_roman: [Option<String>; SLOTS] = std::array::from_fn(|_| None);
@@ -3917,14 +3933,21 @@ impl App {
                 want[CENTER] = if show_dots {
                     "...".to_string()
                 } else if self.snap.has_track() {
-                    let artist = clean_artist(&self.snap.artist)
-                        .map(|a| format!(" — {a}"))
-                        .unwrap_or_default();
-                    format!(
-                        "{}{}",
-                        self.current.as_ref().map(|k| k.title.clone()).unwrap_or_default(),
-                        artist
-                    )
+                    if panel == Some(PanelState::Missing) {
+                        PanelState::Missing.copy().0.to_string()
+                    } else {
+                        let artist = clean_artist(&self.snap.artist)
+                            .map(|a| format!(" — {a}"))
+                            .unwrap_or_default();
+                        format!(
+                            "{}{}",
+                            self.current
+                                .as_ref()
+                                .map(|k| k.title.clone())
+                                .unwrap_or_default(),
+                            artist
+                        )
+                    }
                 } else {
                     "waiting for media…".to_string()
                 };
@@ -3984,6 +4007,12 @@ impl App {
         // Smoothstep: pelan di awal & akhir, bukan berhenti mendadak.
         let e = p * p * (3.0 - 2.0 * p);
         let animating = p < 1.0 && self.prev_shown.iter().any(|s| !s.is_empty());
+        let missing_idle = panel == Some(PanelState::Missing) && self.snap.has_track();
+        let pulse = if missing_idle {
+            missing_pulse(self.line_t0.elapsed().as_secs_f32())
+        } else {
+            1.0
+        };
 
         // Hierarki ukuran berdasarkan jarak dari baris aktif.
         let karaoke = self.cfg.karaoke;
@@ -4088,7 +4117,7 @@ impl App {
             if !self.shown[k].is_empty() {
                 let f = if animating { e } else { 1.0 };
                 let center = egui::pos2(rect.center().x, cy);
-                let color = tint(base, f * slot_fade);
+                let color = tint(base, f * slot_fade * if k == CENTER { pulse } else { 1.0 });
                 if show_dots && k == CENTER {
                     self.draw_dots(ui, center, sizes[k], color);
                     y += heights[k] + gap;
@@ -4118,6 +4147,9 @@ impl App {
             if self.current.is_some() && chrome > 0.01 {
                 self.notfound_panel(ui, rect, state, chrome);
             }
+        }
+        if missing_idle && chrome < 0.01 {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
     }
 
@@ -5244,6 +5276,18 @@ mod tests {
         }
         assert_eq!(decode_lrc(&le), text);
         assert_eq!(decode_lrc(text.as_bytes()), text);
+    }
+
+    #[test]
+    fn idle_dots_only_with_loaded_lyrics() {
+        assert!(!show_idle_dots(false, true, None, false));
+        assert!(!show_idle_dots(false, true, Some(0), true));
+        assert!(show_idle_dots(true, true, None, false));
+        assert!(show_idle_dots(true, true, Some(0), true));
+        assert!(!show_idle_dots(true, true, Some(0), false));
+        assert!(!show_idle_dots(true, false, None, false));
+        assert_eq!(missing_pulse(0.0), 1.0);
+        assert!(missing_pulse(1.2) < 0.4);
     }
 
     #[test]
