@@ -134,6 +134,29 @@ fn wrap_word_groups(
     groups
 }
 
+/// Kata yang sedang dinyanyikan pada `pos`: indeks + fraksi [0,1] bagian kata
+/// yang sudah terisi. `None` = belum ada kata yang mulai.
+fn active_word_wipe(words: &[Word], pos: Duration) -> Option<(usize, f32)> {
+    let k = words.partition_point(|w| w.at <= pos);
+    if k == 0 {
+        return None;
+    }
+    let i = k - 1;
+    let w = &words[i];
+    let end = w
+        .end
+        .filter(|e| *e > w.at)
+        .or_else(|| words.get(i + 1).map(|n| n.at))
+        .unwrap_or(w.at + Duration::from_millis(500));
+    let span = end.saturating_sub(w.at).as_secs_f32().max(0.05);
+    let f = if pos >= end {
+        1.0
+    } else {
+        (pos.saturating_sub(w.at).as_secs_f32() / span).clamp(0.0, 1.0)
+    };
+    Some((i, f))
+}
+
 fn main() -> eframe::Result {
     let mut cfg = Config::load();
     // Tata letak baru (header + 5 baris + footer) butuh ruang; jendela lama
@@ -1275,6 +1298,9 @@ fn track_label(k: &TrackKey) -> String {
 
 impl App {
     fn new(cfg: Config, ctx: &egui::Context) -> Self {
+        // Ctrl+=/- hanya untuk ukuran font lirik; zoom GUI bawaan egui akan
+        // ikut memperbesar semua teks dan chrome.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let (snap_tx, snap_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (search_tx, search_rx) = mpsc::channel();
@@ -1392,11 +1418,11 @@ impl App {
                 .and_then(|k| self.cfg.track_offsets.get(&Self::offset_key(k)).copied())
                 .unwrap_or(0);
             let seq = self.lookup_gen.fetch_add(1, Ordering::Relaxed);
-            self.lyrics.store(Arc::new(Lookup::Loading));
             if let Some(key) = key {
                 if let Some(forced) = self.forced {
                     self.lyrics.store(Arc::new(forced.into_lookup()));
                 } else {
+                    self.lyrics.store(Arc::new(Lookup::Loading));
                     let slot = self.lyrics.clone();
                     let ctx = ctx.clone();
                     let lookup_gen = self.lookup_gen.clone();
@@ -1409,7 +1435,7 @@ impl App {
                         if want_roman
                             && let Lookup::Found(l) = &got
                             && !l.lines.iter().any(|ln| ln.roman.is_some())
-                            && let Lookup::Found(al) = lyrics::fetch_from("amll", &key)
+                            && let Lookup::Found(al) = lyrics::fetch_from_uncached("amll", &key)
                             && al.lines.iter().any(|ln| ln.roman.is_some())
                         {
                             got = Lookup::Found(al);
@@ -1422,6 +1448,8 @@ impl App {
                         }
                     });
                 }
+            } else {
+                self.lyrics.store(Arc::new(Lookup::Missing));
             }
         }
 
@@ -1538,7 +1566,7 @@ impl App {
         let ctx = ctx.clone();
         let lookup_gen = self.lookup_gen.clone();
         std::thread::spawn(move || {
-            if let Lookup::Found(l) = lyrics::fetch_from("amll", &key) {
+            if let Lookup::Found(l) = lyrics::fetch_from_uncached("amll", &key) {
                 // Jangan timpa lirik kalau AMLL tidak membawa romanisasi.
                 if l.lines.iter().any(|ln| ln.roman.is_some())
                     && lookup_gen.load(Ordering::Relaxed) == seq + 1
@@ -1622,19 +1650,25 @@ impl App {
 
     /// Buka jendela Cari Lagu (tombol cari / Ctrl+F / menu).
     fn open_search(&mut self) {
-        let w = &mut self.search_win;
-        w.open = true;
-        w.focus = true;
         // Selalu isi dengan lagu yang sedang diputar, bukan sisa pencarian lama.
-        w.query = self
+        let query = self
             .current
             .as_ref()
             .map(|k| format!("{} {}", k.title, k.artist).trim().to_string())
             .unwrap_or_default();
+        // Hasil pencarian yang masih berjalan dari pembukaan sebelumnya basi.
+        self.search_gen = self.search_gen.wrapping_add(1);
+        let w = &mut self.search_win;
+        w.open = true;
+        w.focus = true;
+        w.query = query;
         w.results.clear();
         w.selected = None;
+        w.busy = false;
+        w.failed = false;
+        let has_query = !w.query.is_empty();
         // Jendela tidak kosong saat dibuka: langsung cari lagu yang diputar.
-        if !w.query.is_empty() {
+        if has_query {
             self.start_search();
         }
     }
@@ -1695,8 +1729,9 @@ impl App {
             let slot = self.lyrics.clone();
             let ctx = ctx.clone();
             let lookup_gen = self.lookup_gen.clone();
+            let key = self.current.clone();
             std::thread::spawn(move || {
-                let got = lyrics::fetch_amll_id(&id);
+                let got = lyrics::fetch_amll_id(&id, key.as_ref());
                 if lookup_gen.load(Ordering::Relaxed) == seq + 1 {
                     slot.store(Arc::new(got));
                     ctx.request_repaint();
@@ -1727,6 +1762,7 @@ impl App {
         if lines.is_empty() {
             return;
         }
+        self.search_win.open = false;
         let title = self
             .current
             .as_ref()
@@ -1755,11 +1791,17 @@ impl App {
         let key = self.sync_win.track.clone().or_else(|| self.current.clone());
         if let Some(key) = key {
             lyrics::save_manual(&key, &lrc, "Sinkron manual");
-            let mut parsed = lyrics::parse_lrc(&lrc);
-            parsed.source = "Sinkron manual".into();
-            self.lyrics
-                .store(Arc::new(Lookup::Found(parsed)));
-            self.manual = true;
+            if self
+                .current
+                .as_ref()
+                .is_some_and(|k| Self::offset_key(k) == Self::offset_key(&key))
+            {
+                let mut parsed = lyrics::parse_lrc(&lrc);
+                parsed.source = "Sinkron manual".into();
+                self.lyrics
+                    .store(Arc::new(Lookup::Found(parsed)));
+                self.manual = true;
+            }
             self.toast = Some(("lirik tersinkron".into(), Instant::now(), 1.8));
         }
         self.sync_win.open = false;
@@ -1818,8 +1860,7 @@ impl App {
                     self.sync_win.stamps[self.sync_win.next] = None;
                 }
                 if keys.0 && self.sync_win.next < total {
-                    self.sync_win.stamps[self.sync_win.next] =
-                        Some(self.clock.now(Instant::now()));
+                    self.sync_win.stamps[self.sync_win.next] = Some(self.position());
                     self.sync_win.next += 1;
                 }
                 if keys.2 && self.sync_win.stamps.iter().any(Option::is_some) {
@@ -3672,34 +3713,28 @@ impl App {
 
             // Kata yang sudah selesai = lebar penuh; kata yang sedang berjalan
             // diisi bertahap sesuai progres waktunya (wipe halus).
-            let k = group.iter().filter(|w| w.at <= pos).count();
-            let base: String = group[..k].iter().map(|w| w.text.as_str()).collect();
-            let mut sung_w = measure_w(ui.ctx(), &base, font.clone());
-            let mut drawn = base.clone();
-            if let Some(next) = group.get(k) {
-                let start = if k > 0 { group[k - 1].at } else { next.at };
-                let span = next.at.saturating_sub(start).as_secs_f32().max(0.05);
-                let f = (pos.saturating_sub(start).as_secs_f32() / span).clamp(0.0, 1.0);
-                let with_word = format!("{base}{}", next.text);
-                let word_w = measure_w(ui.ctx(), &with_word, font.clone()) - sung_w;
-                sung_w += f * word_w.max(0.0);
-                drawn = with_word;
-            }
-            if sung_w > 0.5 {
-                let left = center.x - full_w * 0.5;
-                let clip =
-                    egui::Rect::from_min_size(egui::pos2(left, y), egui::vec2(sung_w, line_h));
-                self.draw_text_clipped(
-                    ui,
-                    egui::pos2(left, line_center.y),
-                    Align2::LEFT_CENTER,
-                    size,
-                    &drawn,
-                    accent,
-                    true,
-                    clip,
-                    false,
-                );
+            if let Some((i, f)) = active_word_wipe(group, pos) {
+                let base: String = group[..i].iter().map(|w| w.text.as_str()).collect();
+                let drawn = format!("{base}{}", group[i].text);
+                let base_w = measure_w(ui.ctx(), &base, font.clone());
+                let word_w = measure_w(ui.ctx(), &drawn, font.clone()) - base_w;
+                let sung_w = base_w + f * word_w.max(0.0);
+                if sung_w > 0.5 {
+                    let left = center.x - full_w * 0.5;
+                    let clip =
+                        egui::Rect::from_min_size(egui::pos2(left, y), egui::vec2(sung_w, line_h));
+                    self.draw_text_clipped(
+                        ui,
+                        egui::pos2(left, line_center.y),
+                        Align2::LEFT_CENTER,
+                        size,
+                        &drawn,
+                        accent,
+                        true,
+                        clip,
+                        false,
+                    );
+                }
             }
             y += line_h;
         }
@@ -5204,6 +5239,26 @@ mod tests {
             "Menghubungi LRCLIB untuk lagu ini."
         );
         assert!(PanelState::from_lookup(&Lookup::Found(lyrics::Lyrics::default())).is_none());
+    }
+
+    #[test]
+    fn word_wipe_follows_active_word_not_next() {
+        let w = |at_ms: u64, end_ms: Option<u64>, text: &str| Word {
+            at: Duration::from_millis(at_ms),
+            end: end_ms.map(Duration::from_millis),
+            text: text.into(),
+        };
+        let words = [w(1000, Some(2000), "a "), w(2000, Some(4000), "b")];
+        assert_eq!(active_word_wipe(&words, Duration::from_millis(500)), None);
+        let (i, f) = active_word_wipe(&words, Duration::from_millis(1500)).unwrap();
+        assert_eq!(i, 0);
+        assert!((f - 0.5).abs() < 0.01);
+        let (i, f) = active_word_wipe(&words, Duration::from_millis(3000)).unwrap();
+        assert_eq!(i, 1);
+        assert!((f - 0.5).abs() < 0.01);
+        let (i, f) = active_word_wipe(&words, Duration::from_millis(9000)).unwrap();
+        assert_eq!(i, 1);
+        assert_eq!(f, 1.0);
     }
 
     #[test]

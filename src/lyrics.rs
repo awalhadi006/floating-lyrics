@@ -1087,8 +1087,9 @@ pub fn search_amll(query: &str) -> Option<Vec<Record>> {
     )
 }
 
-/// Ambil TTML AMLL berdasarkan id hasil pencarian.
-pub fn fetch_amll_id(id: &str) -> Lookup {
+/// Ambil TTML AMLL berdasarkan id hasil pencarian. Bila `save_for` ada,
+/// simpan juga sebagai lirik manual supaya pilihan user bertahan.
+pub fn fetch_amll_id(id: &str, save_for: Option<&TrackKey>) -> Lookup {
     let agent = agent();
     let url = format!("https://api.amll.dev/v1/lyrics/get?id={id}");
     let Some((status, body)) = request(&agent, &url) else {
@@ -1103,6 +1104,9 @@ pub fn fetch_amll_id(id: &str) -> Lookup {
     match json_find_string(&json, &["lyrics", "ttml", "syncedLyrics"]) {
         Some(lrc) => match parse_checked(&lrc) {
             Some(mut l) => {
+                if let Some(key) = save_for {
+                    save_manual(key, &lrc, "AMLL");
+                }
                 l.source = "AMLL".into();
                 Lookup::Found(l)
             }
@@ -1209,9 +1213,7 @@ pub fn clear_draft(key: &TrackKey) {
     clear_draft_at(&draft_dir(), key);
 }
 
-/// Ambil ulang lirik dari satu sumber saja (pilihan manual), lalu simpan ke
-/// cache lagu ini supaya menang atas hasil otomatis berikutnya.
-pub fn fetch_from(name: &str, key: &TrackKey) -> Lookup {
+fn fetch_provider(name: &str, key: &TrackKey) -> (Lookup, Option<(String, String)>) {
     let agent = agent();
     let (label, provider): (&str, Provider) = match name {
         "boidu" => ("Boidu", boidu_get),
@@ -1222,11 +1224,25 @@ pub fn fetch_from(name: &str, key: &TrackKey) -> Lookup {
     if let Some(lrc) = lrc {
         if let Some(mut l) = parse_checked(&lrc) {
             l.source = label.into();
-            store_cache(key, &lrc, label);
-            return Lookup::Found(l);
+            return (Lookup::Found(l), Some((lrc, label.to_string())));
         }
     }
-    if reached { Lookup::Missing } else { Lookup::Failed }
+    (if reached { Lookup::Missing } else { Lookup::Failed }, None)
+}
+
+/// Ambil ulang lirik dari satu sumber saja (pilihan manual), lalu simpan ke
+/// cache lagu ini supaya menang atas hasil otomatis berikutnya.
+pub fn fetch_from(name: &str, key: &TrackKey) -> Lookup {
+    let (got, hit) = fetch_provider(name, key);
+    if let Some((lrc, label)) = hit {
+        store_cache(key, &lrc, &label);
+    }
+    got
+}
+
+/// Seperti `fetch_from`, tapi tidak menimpa cache (dipakai probe romanisasi).
+pub fn fetch_from_uncached(name: &str, key: &TrackKey) -> Lookup {
+    fetch_provider(name, key).0
 }
 
 #[cfg(test)]
