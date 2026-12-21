@@ -1778,7 +1778,9 @@ impl App {
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
+            .with_active(true)
             .with_resizable(false);
+        let mut newly_placed = false;
         if !self.sync_win.placed {
             if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
                 builder = builder.with_position([
@@ -1787,7 +1789,7 @@ impl App {
                 ]);
             }
             self.sync_win.placed = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            newly_placed = true;
         }
 
         let mut save = false;
@@ -1799,6 +1801,9 @@ impl App {
             builder,
             |ui, _class| {
                 ui.ctx().set_visuals(egui::Visuals::dark());
+                if newly_placed {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
                 // Input viewport ini, bukan root: jendela sync punya fokus sendiri.
                 let keys = ui.input(|i| {
                     (
@@ -2151,6 +2156,7 @@ impl App {
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
+            .with_active(true)
             .with_resizable(false);
         if !self.editor.placed {
             if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
@@ -2160,7 +2166,6 @@ impl App {
                 ]);
             }
             self.editor.placed = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
 
         let mut save = false;
@@ -2314,6 +2319,7 @@ impl App {
                 );
                 if self.editor.focus {
                     self.editor.focus = false;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                     ui.memory_mut(|m| m.request_focus(egui::Id::unique("editor-text")));
                 }
                 if changed {
@@ -2459,7 +2465,9 @@ impl App {
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
+            .with_active(true)
             .with_resizable(false);
+        let mut newly_placed = false;
         if !self.search_win.placed {
             // Jendela ini lebih besar dari overlay, jadi taruh di tengah monitor.
             if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
@@ -2469,6 +2477,7 @@ impl App {
                 ]);
             }
             self.search_win.placed = true;
+            newly_placed = true;
         }
 
         ctx.show_viewport_immediate(
@@ -2476,6 +2485,9 @@ impl App {
             builder,
             |ui, _class| {
                 ui.ctx().set_visuals(egui::Visuals::dark());
+                if newly_placed {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
                 let rect = ui.max_rect();
                 let w = rect.width();
                 let painter = ui.painter();
