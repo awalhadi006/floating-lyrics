@@ -791,6 +791,11 @@ enum PanelState {
     Failed,
 }
 
+/// Lirik ber-timestamp kata (TTML/KPOE) sehingga sorotan per kata bisa jalan.
+fn has_word_timing(lookup: &Lookup) -> bool {
+    matches!(lookup, Lookup::Found(l) if l.lines.iter().any(|ln| !ln.words.is_empty()))
+}
+
 impl PanelState {
     fn from_lookup(l: &Lookup) -> Option<Self> {
         match l {
@@ -1509,6 +1514,20 @@ impl App {
     fn bump_font(&mut self, delta: f32) {
         self.cfg.font_size = (self.cfg.font_size + delta).clamp(16.0, 96.0);
         self.cfg.save();
+    }
+
+    /// Mode per kata butuh timestamp kata; matikan otomatis bila mode tersimpan
+    /// masih menyala tetapi lirik aktif hanya line-sync biasa.
+    fn sync_word_karaoke(&mut self) {
+        if self.cfg.word_karaoke
+            && matches!(
+                &**self.lyrics.load(),
+                Lookup::Found(l) if !l.lines.iter().any(|ln| !ln.words.is_empty())
+            )
+        {
+            self.cfg.word_karaoke = false;
+            self.cfg.save();
+        }
     }
 
     fn reload_lyrics(&mut self) {
@@ -3492,11 +3511,7 @@ impl App {
                 self.cfg.word_karaoke = false;
                 self.cfg.save();
             } else {
-                let supported = matches!(
-                    &**self.lyrics.load(),
-                    Lookup::Found(l) if l.lines.iter().any(|ln| !ln.words.is_empty())
-                );
-                if supported {
+                if has_word_timing(&self.lyrics.load()) {
                     self.cfg.word_karaoke = true;
                     self.cfg.save();
                 } else {
@@ -4942,6 +4957,7 @@ impl eframe::App for App {
                 }
             }
         }
+        self.sync_word_karaoke();
         // Auto-fit tinggi window saat mode/ukuran font berganti: karaoke = 2
         // baris (aktif + next), biasa = 5 baris. User tetap bebas mengubah
         // tinggi manual; fit hanya berjalan saat kunci berubah.
@@ -5239,6 +5255,25 @@ mod tests {
             "Menghubungi LRCLIB untuk lagu ini."
         );
         assert!(PanelState::from_lookup(&Lookup::Found(lyrics::Lyrics::default())).is_none());
+    }
+
+    #[test]
+    fn word_timing_requires_words() {
+        let mut l = Lyrics::default();
+        assert!(!has_word_timing(&Lookup::Found(l.clone())));
+        assert!(!has_word_timing(&Lookup::Loading));
+        l.lines.push(lyrics::Line {
+            at: Duration::ZERO,
+            end: None,
+            text: "a".into(),
+            words: vec![Word {
+                at: Duration::ZERO,
+                end: None,
+                text: "a".into(),
+            }],
+            roman: None,
+        });
+        assert!(has_word_timing(&Lookup::Found(l)));
     }
 
     #[test]
