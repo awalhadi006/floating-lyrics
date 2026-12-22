@@ -2,7 +2,7 @@
 
 Sumber analisis: `C:\Users\PONDOK\Downloads\Ektensii\Ektensii`
 (README, `docs/matching.md`, `docs/roadmap.md`, CHANGELOG, `content.js`, `lib/`).
-Status: backlog — belum ada yang dikerjakan.
+Status: Task 1 selesai (diverifikasi di kode, 2026-12-21). Task 2–6 backlog; Task 7 ditunda; Task 8 spec dibuat; Task 9 spec dibuat; Task 10 audit selesai (tidak ada perubahan).
 
 ## Sudah ada di desktop (jangan diadopsi ulang)
 
@@ -21,7 +21,7 @@ opasitas, klik tembus, update otomatis.
 
 ---
 
-## Task 1 — Editor lirik manual + lirik manual aman (prioritas tertinggi)
+## Task 1 — Editor lirik manual + lirik manual aman ✅ selesai (2026-12-21)
 
 Masalah: desktop belum bisa mengedit lirik tersinkron hasil ambil (hanya Tap
 Sinkron untuk teks biasa atau buka file `.lrc`). "Bersihkan cache lirik" juga
@@ -63,6 +63,9 @@ memilih durasi terdekat tanpa cek judul/artis; belum ada ambang minimum.
 Estimasi: 1–2 jam + test.
 
 ## Task 3 — Tap Sinkron sadar-offset + kalibrasi klik kanan
+
+> Catatan (2026-12-21): item 1 sudah ada di kode — stempel memakai
+> `self.position()` (main.rs:1893). Tinggal item 2 (kalibrasi klik kanan).
 
 Masalah: `sync_window` menstempel `self.clock.now()` (posisi mentah) padahal
 tampilan memakai `position()` = posisi + `offset_ms`; offset ≠ 0 menggeser hasil.
@@ -107,7 +110,7 @@ Estimasi: ±1 jam.
 
 Estimasi: 45–60 menit.
 
-## Task 7 — Multi-lagu untuk video kompilasi (pengembangan, opsional)
+## Task 7 — Multi-lagu untuk video kompilasi (ditunda — opsional)
 
 Fitur besar; desktop tidak punya akses halaman YouTube. Opsi:
 - versi manual: tandai lagu baru pada posisi saat ini, daftar lagu per video
@@ -117,3 +120,60 @@ Fitur besar; desktop tidak punya akses halaman YouTube. Opsi:
   metadata ke aplikasi desktop.
 
 Estimasi: 2–4 jam untuk versi manual; lebih lama untuk companion extension.
+
+## Task 8 — Pulihkan overlay yang disembunyikan ("Sembunyikan sampai ganti lagu")
+
+Masalah: "Sembunyikan sampai ganti lagu" (main.rs ~4778) mengeset `self.hidden = true`;
+seluruh UI tidak digambar dan window jadi full-passthrough. Satu-satunya pemulih
+adalah tombol `H` (main.rs ~4910), tapi itu butuh fokus window — dan window
+tersembunyi tidak bisa diklik/difokus. Kalau lagu tak kunjung ganti, tidak ada
+cara memunculkan kembali selain restart.
+
+Mekanisme (pilih satu, lihat spec terpisah):
+- Tray icon (Shell_NotifyIcon; fitur Win32_UI_Shell sudah ada).
+- Global hotkey (RegisterHotKey; fitur Win32_UI_Input_KeyboardAndMouse sudah ada).
+- Relaunch-to-restore (mutex single-instance: exe kedua menyuruh instance pertama tampil).
+
+Tambahan: klik ikon taskbar harus me-minimize overlay (sekarang tidak terjadi —
+`enforce_borderless` membuang `WS_MINIMIZEBOX`). Lihat spec.
+
+Status: spec dibuat 2026-12-22 (tray icon + taskbar minimize) — menunggu persetujuan. Estimasi: 30–60 menit.
+
+## Task 9 — Game mode: sembunyikan otomatis saat layar penuh
+
+Masalah: saat bermain game/fullscreen, overlay tetap terlihat di atas game dan
+mengganggu. Tidak ada cara otomatis menyembunyikan overlay saat game di foreground.
+
+1. Config baru `game_mode: bool` (default `false`).
+2. `hit::foreground_is_fullscreen()`: cek window foreground lain layar penuh via
+   `GetForegroundWindow` + `GetMonitorInfoW` (coverage ≥90% monitor).
+3. Di `App::ui()`, polling tiap ~1 detik saat `game_mode` aktif; simpan hasil ke
+   `game_detected`.
+4. Render gate: `if !self.hidden && !game_hiding` (ganti `if !self.hidden` di
+   main.rs:5095); passthrough otomatis lewat `show_chrome`.
+5. Sembunyikan manual (`H` / menu) tetap prioritas; game mode tidak override.
+
+Estimasi: 30–45 menit.
+
+## Task 10 — Optimasi fitur crate `windows` (audit selesai)
+
+Audit semua 10 modul crate `windows` di `Cargo.toml`: semuanya terpakai (hit.rs,
+media.rs, main.rs, tray.rs). Tidak ada modul yang bisa dimatikan saat ini.
+`Cargo.toml` tidak berubah. Jika Task 8 tidak dilanjutkan, matikan
+`Win32_UI_Shell`. Jika dialog file dihapus, matikan `Win32_UI_Controls_Dialogs`.
+
+UPX tidak dipakai (risiko false positive SmartScreen/antivirus).
+`opt-level = "s"` pertimbangkan nanti (kode sedikit lebih lambat, binary lebih
+kecil).
+
+## Task 11 — Batasi cache hasil pencarian lirik (sebelum refactoring)
+
+Hasil pencarian di jendela Cari Lagu (`SearchWin.results`) dibatasi maksimal 50
+item dan dibuang saat jendela ditutup, untuk hemat RAM.
+
+1. Di `start_search` (main.rs:1706), setelah `rank_records` dan sebelum kirim
+   hasil, tambah `list.truncate(50)`.
+2. Di setiap jalur penutupan jendela cari (`search_win.open = false`),
+   tambah `self.search_win.results.clear()`.
+
+Estimasi: 30–45 menit.
