@@ -550,6 +550,13 @@ fn words(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// Kata query cocok dengan kata field? Kata utuh selalu; kata ≥ 4 huruf boleh
+/// cocok sebagai bagian kata (judul CJK/panjang yang dipotong berbeda).
+fn word_hit(have: &[String], w: &str) -> bool {
+    have.iter()
+        .any(|h| h == w || (w.chars().count() >= 4 && h.contains(w)))
+}
+
 /// Cocokkan satu field teks dengan query: 1.0 bila sama persis
 /// (case-insensitive), selain itu fraksi kata query yang muncul sebagai kata
 /// utuh di field (tanda baca diabaikan).
@@ -566,7 +573,7 @@ fn field_match(field: &str, query: &str) -> f32 {
         return 0.0;
     }
     let have = words(field);
-    let hits = want.iter().filter(|w| have.contains(w)).count();
+    let hits = want.iter().filter(|w| word_hit(&have, w)).count();
     hits as f32 / want.len() as f32
 }
 
@@ -591,7 +598,7 @@ fn series_match(rec: &Record, series: &str) -> f32 {
     let mut have = words(&rec.track_name);
     have.extend(words(&rec.album_name));
     have.extend(words(&rec.artist_name));
-    let hits = want.iter().filter(|w| have.contains(w)).count();
+    let hits = want.iter().filter(|w| word_hit(&have, w)).count();
     hits as f32 / want.len() as f32
 }
 
@@ -1981,6 +1988,19 @@ mod tests {
         assert!(
             score(&rec, &k.title, &k.artist, k.series.as_deref(), k.duration_s) < 0.8,
             "kata 'go' tidak boleh dianggap cocok dengan 'goodbye'"
+        );
+    }
+
+    #[test]
+    fn kata_panjang_boleh_cocok_sebagian() {
+        let rec: Record = serde_json::from_str(
+            r#"{"trackName":"残酷な天使のテーゼ","artistName":"X","duration":240,"syncedLyrics":"[00:01.00] a"}"#,
+        )
+        .unwrap();
+        let k = key("残酷な天使", "X", Some(240));
+        assert!(
+            score(&rec, &k.title, &k.artist, k.series.as_deref(), k.duration_s) >= 0.9,
+            "kata panjang (>= 4 huruf) boleh cocok sebagai bagian kata"
         );
     }
 
