@@ -2,7 +2,7 @@
 
 Sumber analisis: `C:\Users\PONDOK\Downloads\Ektensii\Ektensii`
 (README, `docs/matching.md`, `docs/roadmap.md`, CHANGELOG, `content.js`, `lib/`).
-Status: Task 1 selesai (diverifikasi di kode, 2026-12-21). Task 2 selesai (2026-12-22, branch `feat/pencocokan-lirik-berbobot`, menunggu push). Task 3–6 backlog; Task 7 ditunda; Task 8 spec dibuat; Task 9 spec dibuat; Task 10 audit selesai (tidak ada perubahan).
+Status: Task 1 selesai (diverifikasi di kode, 2026-12-21). Task 2 selesai (2026-12-22, branch `feat/pencocokan-lirik-berbobot`, menunggu push). Task 6 selesai (2026-12-22, branch `feat/progress-stop-pencarian`). Task 3–5 backlog; Task 7 ditunda; Task 8 spec dibuat; Task 9 spec dibuat; Task 10 audit selesai (tidak ada perubahan).
 
 ## Sudah ada di desktop (jangan diadopsi ulang)
 
@@ -109,7 +109,11 @@ Estimasi: 45–60 menit.
 
 Estimasi: ±1 jam.
 
-## Task 6 — Progress + tombol stop pencarian
+## Task 6 — Progress + tombol stop pencarian ✅ selesai (2026-12-22)
+
+Plan: `docs/superpowers/plans/2026-12-22-task6-progress-stop.md`,
+spec: `docs/superpowers/specs/2026-12-21-progress-stop-pencarian-design.md`.
+Branch: `feat/progress-stop-pencarian`.
 
 1. Status pencarian menampilkan sumber yang sedang dicari, persentase/langkah,
    dan waktu berjalan.
