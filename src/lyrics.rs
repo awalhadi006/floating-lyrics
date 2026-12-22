@@ -284,6 +284,68 @@ pub fn clean_title(raw: &str) -> (String, Option<String>) {
     (title, artist)
 }
 
+/// Pisahkan judul dari nama seri bila ada penanda OST/Soundtrack/Theme Song.
+/// `Digimon OST - Butterfly`, `Butterfly - Digimon OST`, `Butterfly (Digimon OST)`
+/// → `("Butterfly", Some("Digimon"))`. Tanpa penanda → `(title, None)`.
+pub fn parse_ost_title(title: &str) -> (String, Option<String>) {
+    let s = squash(title.trim());
+    if let (Some(open), true) = (s.rfind('('), s.ends_with(')')) {
+        if let Some(series) = ost_series(&s[open + 1..s.len() - 1]) {
+            let rest = s[..open].trim();
+            if !rest.is_empty() {
+                return (rest.to_string(), Some(series));
+            }
+        }
+    }
+    for sep in [" - ", " – ", " — "] {
+        let parts: Vec<&str> = s.split(sep).collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        for (i, part) in parts.iter().enumerate() {
+            let Some(series) = ost_series(part) else {
+                continue;
+            };
+            let rest: Vec<&str> = parts
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, p)| p.trim())
+                .collect();
+            let rest = squash(&rest.join(" "));
+            if !rest.is_empty() {
+                return (rest, Some(series));
+            }
+        }
+    }
+    (title.to_string(), None)
+}
+
+/// Nama seri di segmen bila ada penanda OST/Soundtrack/Theme Song (kata utuh).
+fn ost_series(seg: &str) -> Option<String> {
+    let tokens: Vec<&str> = seg
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has = |w: &str| tokens.iter().any(|t| t.eq_ignore_ascii_case(w));
+    let theme_song = tokens.windows(2).any(|w| {
+        w[0].eq_ignore_ascii_case("theme") && w[1].eq_ignore_ascii_case("song")
+    });
+    if !(has("ost") || has("soundtrack") || theme_song) {
+        return None;
+    }
+    let name: Vec<&str> = tokens
+        .iter()
+        .copied()
+        .filter(|t| {
+            !["ost", "soundtrack", "theme", "song"]
+                .iter()
+                .any(|m| t.eq_ignore_ascii_case(m))
+        })
+        .collect();
+    (!name.is_empty()).then(|| name.join(" "))
+}
+
 /// Bersihkan nama artis SMTC: YouTube Music menaruh "- Topic" sebagai nama
 /// channel auto-generated, bukan bagian nama artis. Kembali `None` kalau
 /// hasilnya kosong atau cuma "Topic".
@@ -301,12 +363,58 @@ pub fn clean_artist(raw: &str) -> Option<String> {
     (!a.is_empty() && !a.eq_ignore_ascii_case("topic")).then_some(a)
 }
 
+/// Nama artis dari channel SMTC/YouTube. Channel generik → `None`; channel
+/// resmi (akhiran "Official YouTube Channel", "VEVO", "- Topic") → nama artis.
+pub fn parse_channel_artist(channel: &str) -> Option<String> {
+    let mut s = squash(channel);
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_lowercase();
+    let mut vevo = false;
+    for suffix in ["official youtube channel", "vevo", "- topic"] {
+        if lower.ends_with(suffix) {
+            s.truncate(s.len() - suffix.len());
+            vevo = suffix == "vevo";
+            break;
+        }
+    }
+    let s = s.trim().trim_end_matches('-').trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("topic") {
+        return None;
+    }
+    let s = if vevo { split_camel(s) } else { s.to_string() };
+    let s = squash(&s);
+    let last = s.rsplit([' ', '-']).next().unwrap_or("");
+    if s.is_empty()
+        || s.eq_ignore_ascii_case("various artists")
+        || last.eq_ignore_ascii_case("soundtrack")
+        || last.eq_ignore_ascii_case("ost")
+    {
+        return None;
+    }
+    Some(s)
+}
+
+fn split_camel(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    let mut prev_lower = false;
+    for ch in s.chars() {
+        if ch.is_uppercase() && prev_lower {
+            out.push(' ');
+        }
+        out.push(ch);
+        prev_lower = ch.is_lowercase();
+    }
+    out
+}
+
 /// Judul + artis final dari metadata SMTC. Channel lirik di YouTube sering
 /// membalik urutan ("Judul - Artis (Lyrics)"). Kalau segmen kedua cocok dengan
 /// nama artis SMTC, tukar supaya judul dan artis tidak tertukar.
 pub fn parse_track(title_raw: &str, artist_raw: &str) -> (String, String) {
     let (title, from_title) = clean_title(title_raw);
-    let hint = clean_artist(artist_raw);
+    let hint = parse_channel_artist(artist_raw);
     match (from_title, hint) {
         (Some(first), Some(hint)) => {
             if mentions(&hint, &title) && !mentions(&hint, &first) {
@@ -396,47 +504,109 @@ fn fmt_time(at: Duration) -> String {
     format!("{:02}:{:02}.{:02}", secs / 60, secs % 60, at.subsec_millis() / 10)
 }
 
-pub fn pick_best(records: &[Record], duration_s: Option<u64>) -> Option<Record> {
-    let with_sync: Vec<&Record> = records
-        .iter()
-        .filter(|r| r.synced_lyrics.as_deref().is_some_and(|s| !s.is_empty()))
-        .collect();
-    match duration_s {
-        None => with_sync.first().map(|r| (*r).clone()),
-        // Durasi paling dekat menang; tidak ada yang persis bukan alasan
-        // mengambil hasil pertama yang kebetulan urut.
-        Some(d) => with_sync
-            .into_iter()
-            .min_by(|a, b| {
-                (a.duration - d as f64)
-                    .abs()
-                    .total_cmp(&(b.duration - d as f64).abs())
-            })
-            .cloned(),
+/// Cocokkan satu field teks dengan query: 1.0 bila sama persis
+/// (case-insensitive), selain itu fraksi kata query yang muncul di field.
+fn field_match(field: &str, query: &str) -> f32 {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return 0.0;
+    }
+    let f = field.trim().to_lowercase();
+    if f == q {
+        return 1.0;
+    }
+    let words: Vec<&str> = q.split_whitespace().collect();
+    let hits = words.iter().filter(|w| f.contains(**w)).count();
+    hits as f32 / words.len() as f32
+}
+
+/// Durasi ≤ 2 dtk = 1.0; ≥ 15 dtk = 0.0; di antaranya interpolasi linear.
+fn duration_match(rec_s: f64, want_s: u64) -> f32 {
+    let diff = (rec_s - want_s as f64).abs();
+    if diff <= 2.0 {
+        1.0
+    } else if diff >= 15.0 {
+        0.0
+    } else {
+        ((15.0 - diff) / 13.0) as f32
     }
 }
 
-/// Urutkan hasil cari: cocok judul dulu, lalu artis, lalu durasi terdekat.
-/// `duration_s` = durasi lagu yang sedang diputar (kalau ada).
-pub fn rank_records(records: &mut [Record], query: &str, duration_s: Option<u64>) {
-    let words: Vec<String> = query
+/// Fraksi kata seri yang muncul di judul, album, atau artis record.
+fn series_match(rec: &Record, series: &str) -> f32 {
+    let words: Vec<String> = series
         .to_lowercase()
         .split_whitespace()
         .map(str::to_string)
         .collect();
-    let hits = |text: &str, words: &[String]| {
-        let low = text.to_lowercase();
-        words.iter().filter(|w| low.contains(w.as_str())).count()
+    if words.is_empty() {
+        return 0.0;
+    }
+    let fields = [
+        rec.track_name.to_lowercase(),
+        rec.album_name.to_lowercase(),
+        rec.artist_name.to_lowercase(),
+    ];
+    let hits = words
+        .iter()
+        .filter(|w| fields.iter().any(|f| f.contains(w.as_str())))
+        .count();
+    hits as f32 / words.len() as f32
+}
+
+/// Skor kecocokan: judul 0.5 / artis 0.25 / durasi 0.25, bonus synced +0.03
+/// (bisa sedikit di atas 1.0). Artis kosong + ada seri OST → seri menggantikan
+/// artis; artis & seri kosong → judul 0.75 / durasi 0.25. Durasi/record tak
+/// diketahui → komponennya dibuang dan bobot dinormalisasi ulang.
+fn score(rec: &Record, title: &str, artist: &str, duration_s: Option<u64>) -> f32 {
+    let (q_title, series) = parse_ost_title(title);
+    let no_artist = artist.trim().is_empty();
+    let title_w = if no_artist && series.is_none() {
+        0.75
+    } else {
+        0.5
     };
-    let diff = |r: &Record| match duration_s {
-        Some(d) => (r.duration - d as f64).abs(),
-        None => f64::MAX,
+    let mut total = field_match(&rec.track_name, &q_title) * title_w;
+    let mut weight = title_w;
+    if !no_artist {
+        total += field_match(&rec.artist_name, artist) * 0.25;
+        weight += 0.25;
+    } else if let Some(series) = series.as_deref() {
+        total += series_match(rec, series) * 0.25;
+        weight += 0.25;
+    }
+    if let (Some(d), true) = (duration_s, rec.duration > 0.0) {
+        total += duration_match(rec.duration, d) * 0.25;
+        weight += 0.25;
+    }
+    let mut s = if weight > 0.0 { total / weight } else { 0.0 };
+    if rec.synced().is_some() {
+        s += 0.03;
+    }
+    s
+}
+
+/// Auto-fetch: skor tertinggi di antara record bersinkron; tolak skor < 0.5.
+pub fn pick_best(records: &[Record], key: &TrackKey) -> Option<Record> {
+    records
+        .iter()
+        .filter(|r| r.synced().is_some())
+        .map(|r| (score(r, &key.title, &key.artist, key.duration_s), r))
+        .filter(|(s, _)| *s >= 0.5)
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, r)| r.clone())
+}
+
+/// Urutkan hasil cari manual berdasar skor menurun. Query "Judul - Artis"
+/// dipecah jadi judul/artis; tanpa pemisah seluruhnya dianggap judul.
+pub fn rank_records(records: &mut [Record], query: &str, duration_s: Option<u64>) {
+    let (title, artist) = match query.split_once(" - ") {
+        Some((t, a)) => (t.trim(), a.trim()),
+        None => (query.trim(), ""),
     };
     records.sort_by(|a, b| {
-        hits(&b.track_name, &words)
-            .cmp(&hits(&a.track_name, &words))
-            .then_with(|| hits(&b.artist_name, &words).cmp(&hits(&a.artist_name, &words)))
-            .then_with(|| diff(a).total_cmp(&diff(b)))
+        score(b, title, artist, duration_s)
+            .total_cmp(&score(a, title, artist, duration_s))
             .then_with(|| a.track_name.cmp(&b.track_name))
     });
 }
@@ -714,7 +884,7 @@ fn lrclib_search(agent: &ureq::Agent, key: &TrackKey) -> (bool, Option<String>) 
     }
     let lrc = serde_json::from_str::<Vec<Record>>(&body)
         .ok()
-        .and_then(|recs| pick_best(&recs, key.duration_s))
+        .and_then(|recs| pick_best(&recs, key))
         .and_then(|r| r.synced().map(str::to_string));
     (true, lrc)
 }
@@ -1476,6 +1646,57 @@ mod tests {
     }
 
     #[test]
+    fn parsers_ost_title_dan_seri() {
+        assert_eq!(
+            parse_ost_title("Digimon OST - Butterfly"),
+            ("Butterfly".to_string(), Some("Digimon".to_string()))
+        );
+        assert_eq!(
+            parse_ost_title("Butterfly - Digimon OST"),
+            ("Butterfly".to_string(), Some("Digimon".to_string()))
+        );
+        assert_eq!(
+            parse_ost_title("Butterfly (Digimon OST)"),
+            ("Butterfly".to_string(), Some("Digimon".to_string()))
+        );
+        assert_eq!(
+            parse_ost_title("Butterfly"),
+            ("Butterfly".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn parse_track_abaikan_channel_generik_dan_pakai_channel_resmi() {
+        assert_eq!(
+            parse_track("vampire", "Animania Soundtrack"),
+            ("vampire".to_string(), String::new())
+        );
+        assert_eq!(
+            parse_track("vampire", "FLOW Official YouTube Channel"),
+            ("vampire".to_string(), "FLOW".to_string())
+        );
+    }
+
+    #[test]
+    fn parsers_artis_dari_channel_smtc() {
+        assert_eq!(parse_channel_artist("Animania Soundtrack"), None);
+        assert_eq!(parse_channel_artist("Anime OST"), None);
+        assert_eq!(parse_channel_artist("Various Artists"), None);
+        assert_eq!(
+            parse_channel_artist("FLOW Official YouTube Channel"),
+            Some("FLOW".to_string())
+        );
+        assert_eq!(
+            parse_channel_artist("FLOW - Topic"),
+            Some("FLOW".to_string())
+        );
+        assert_eq!(
+            parse_channel_artist("ArianaGrandeVEVO"),
+            Some("Ariana Grande".to_string())
+        );
+    }
+
+    #[test]
     fn track_title_first_gets_swapped_for_lyrics_channel() {
         // Channel lirik: "Judul - Artis (Lyrics)", nama channel memuat artis.
         let (t, a) = parse_track(
@@ -1531,22 +1752,120 @@ mod tests {
         serde_json::from_str(RESULTS).unwrap()
     }
 
+    fn key(title: &str, artist: &str, duration_s: Option<u64>) -> TrackKey {
+        TrackKey {
+            title: title.into(),
+            artist: artist.into(),
+            album: String::new(),
+            duration_s,
+        }
+    }
+
     #[test]
     fn picks_closest_with_synced_lyrics() {
-        let best = pick_best(&recs(), Some(202)).unwrap();
+        let best = pick_best(&recs(), &key("A", "X", Some(202))).unwrap();
         assert_eq!(best.duration, 201.0);
     }
 
     #[test]
     fn falls_back_to_nearest_duration() {
-        let best = pick_best(&recs(), Some(400)).unwrap();
+        let best = pick_best(&recs(), &key("A", "X", Some(400))).unwrap();
         assert_eq!(best.duration, 260.0);
     }
 
     #[test]
     fn ignores_records_without_synced() {
-        let best = pick_best(&recs(), None).unwrap();
+        let best = pick_best(&recs(), &key("A", "X", None)).unwrap();
         assert!(best.synced_lyrics.is_some());
+    }
+
+    #[test]
+    fn skor_berbobot_judul_artis_durasi() {
+        let a: Record = serde_json::from_str(
+            r#"{"trackName":"Butterfly","artistName":"Kouji Wada","duration":180,"syncedLyrics":"[00:01.00] a"}"#,
+        )
+        .unwrap();
+        let b: Record = serde_json::from_str(
+            r#"{"trackName":"Butterfly","artistName":"Artis Salah","duration":180,"syncedLyrics":"[00:01.00] b"}"#,
+        )
+        .unwrap();
+        let k = key("Butterfly", "Kouji Wada", Some(180));
+        assert!(
+            score(&a, &k.title, &k.artist, k.duration_s)
+                > score(&b, &k.title, &k.artist, k.duration_s)
+        );
+    }
+
+    #[test]
+    fn seri_ost_menggantikan_artis_kosong() {
+        let a: Record = serde_json::from_str(
+            r#"{"trackName":"Butterfly","artistName":"Kouji Wada","albumName":"Digimon Adventure","duration":180,"syncedLyrics":"[00:01.00] a"}"#,
+        )
+        .unwrap();
+        let b: Record = serde_json::from_str(
+            r#"{"trackName":"Butterfly","artistName":"Kouji Wada","albumName":"Other","duration":180,"syncedLyrics":"[00:01.00] b"}"#,
+        )
+        .unwrap();
+        let k = key("Digimon OST - Butterfly", "", Some(180));
+        assert!(
+            score(&a, &k.title, &k.artist, k.duration_s)
+                > score(&b, &k.title, &k.artist, k.duration_s)
+        );
+    }
+
+    #[test]
+    fn hasil_synced_mengalahkan_non_synced() {
+        let mut list: Vec<Record> = serde_json::from_str(
+            r#"[
+             {"trackName":"Butterfly","artistName":"Kouji Wada","duration":180,"syncedLyrics":null},
+             {"trackName":"Butterfly","artistName":"Kouji Wada","duration":180,"syncedLyrics":"[00:01.00] a"}
+             ]"#,
+        )
+        .unwrap();
+        rank_records(&mut list, "Butterfly - Kouji Wada", Some(180));
+        assert!(list[0].synced().is_some());
+    }
+
+    #[test]
+    fn ambang_setengah_menolak_kecocokan_lemah() {
+        let recs: Vec<Record> = serde_json::from_str(
+            r#"[{"trackName":"Lagu Lain","artistName":"Artis Lain","duration":100,"syncedLyrics":"[00:01.00] a"}]"#,
+        )
+        .unwrap();
+        let k = key("Butterfly", "Kouji Wada", Some(180));
+        assert!(pick_best(&recs, &k).is_none());
+    }
+
+    #[test]
+    fn kasus_nyata_digimon_ost_butterfly() {
+        let recs: Vec<Record> = serde_json::from_str(
+            r#"[
+             {"trackName":"Butterfly","artistName":"Kouji Wada","albumName":"Digimon Adventure","duration":181,"syncedLyrics":"[00:01.00] a"},
+             {"trackName":"Butterfly","artistName":"Someone Else","albumName":"Other","duration":180,"syncedLyrics":"[00:01.00] b"}
+             ]"#,
+        )
+        .unwrap();
+        let best = pick_best(&recs, &key("Digimon OST - Butterfly", "Kouji Wada", Some(180)))
+            .unwrap();
+        assert_eq!(best.artist_name, "Kouji Wada");
+        let best = pick_best(&recs, &key("Digimon OST - Butterfly", "", Some(180))).unwrap();
+        assert_eq!(best.artist_name, "Kouji Wada");
+    }
+
+    #[test]
+    fn kasus_nyata_flow_go_special_anime_movie() {
+        let recs: Vec<Record> = serde_json::from_str(
+            r#"[
+             {"trackName":"GO!!!","artistName":"FLOW","duration":215,"syncedLyrics":"[00:01.00] a"},
+             {"trackName":"GO!!!","artistName":"FLOW","duration":216,"syncedLyrics":null},
+             {"trackName":"Sign","artistName":"FLOW","duration":215,"syncedLyrics":"[00:01.00] b"}
+             ]"#,
+        )
+        .unwrap();
+        let best =
+            pick_best(&recs, &key("GO!!! Special Anime Movie", "FLOW", Some(215))).unwrap();
+        assert_eq!(best.track_name, "GO!!!");
+        assert!(best.synced().is_some());
     }
 
     #[test]
