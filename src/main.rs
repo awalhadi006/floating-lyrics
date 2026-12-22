@@ -841,8 +841,34 @@ impl PanelState {
     }
 }
 
-/// Satu hasil pencarian: judul + artis · album, durasi, badge jenis lirik.
-fn search_row(ui: &mut egui::Ui, rec: &Record, selected: bool) -> egui::Response {
+/// Hasil pencarian manual dari satu sumber, dengan skor kecocokan.
+#[derive(Clone)]
+struct SearchHit {
+    rec: Record,
+    source: String,
+    score: f32,
+}
+
+/// Urutkan skor menurun lalu buang duplikat judul+artis (case-insensitive).
+fn dedup_hits(mut hits: Vec<SearchHit>) -> Vec<SearchHit> {
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.rec.track_name.cmp(&b.rec.track_name))
+    });
+    let mut seen = std::collections::HashSet::new();
+    hits.retain(|h| {
+        seen.insert((
+            h.rec.track_name.trim().to_lowercase(),
+            h.rec.artist_name.trim().to_lowercase(),
+        ))
+    });
+    hits
+}
+
+/// Satu hasil pencarian: judul + artis · album · sumber · skor, durasi, badge jenis lirik.
+fn search_row(ui: &mut egui::Ui, hit: &SearchHit, selected: bool) -> egui::Response {
+    let rec = &hit.rec;
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 58.0), egui::Sense::click());
     let painter = ui.painter();
@@ -859,11 +885,14 @@ fn search_row(ui: &mut egui::Ui, rec: &Record, selected: bool) -> egui::Response
     }
 
     let karaoke = rec.amll_id.is_some();
+    let remote = rec.qq_mid.is_some() || rec.netease_id.is_some();
     let synced = rec.synced().is_some();
     let badge_text = if karaoke {
         "Karaoke"
     } else if synced {
         "Tersinkron"
+    } else if remote {
+        "Ambil lirik"
     } else {
         "Teks biasa"
     };
@@ -902,11 +931,14 @@ fn search_row(ui: &mut egui::Ui, rec: &Record, selected: bool) -> egui::Response
         FontId::new(14.0, egui::FontFamily::Name(SEMI.into())),
         FG,
     );
-    let sub = if rec.album_name.is_empty() {
-        rec.artist_name.clone()
-    } else {
-        format!("{} · {}", rec.artist_name, rec.album_name)
-    };
+    let mut sub_parts = vec![hit.source.clone(), format!("skor {:.2}", hit.score)];
+    if !rec.artist_name.is_empty() {
+        sub_parts.push(rec.artist_name.clone());
+    }
+    if !rec.album_name.is_empty() {
+        sub_parts.push(rec.album_name.clone());
+    }
+    let sub = sub_parts.join(" · ");
     painter.text(
         egui::pos2(rect.left() + 12.0, rect.center().y + 11.0),
         Align2::LEFT_CENTER,
@@ -1110,8 +1142,8 @@ struct App {
     editor: EditorWin,
     /// Ketukan pertama tombol bersihkan cache di menu (konfirmasi dua ketuk).
     clear_armed: Option<Instant>,
-    search_tx: Sender<(u64, Option<Vec<Record>>)>,
-    search_rx: Receiver<(u64, Option<Vec<Record>>)>,
+    search_tx: Sender<(u64, Option<Vec<SearchHit>>)>,
+    search_rx: Receiver<(u64, Option<Vec<SearchHit>>)>,
     /// Nomor pencarian terakhir; hasil dengan nomor lama dibuang.
     search_gen: u64,
     update_tx: Sender<update::Event>,
@@ -1161,7 +1193,7 @@ enum MenuSub {
 struct SearchWin {
     open: bool,
     query: String,
-    results: Vec<Record>,
+    results: Vec<SearchHit>,
     /// Indeks di `results`, bukan indeks baris yang terlihat.
     selected: Option<usize>,
     filter: LyricFilter,
@@ -1720,25 +1752,66 @@ impl App {
         let tx = self.search_tx.clone();
         let duration = self.current.as_ref().and_then(|k| k.duration_s);
         std::thread::spawn(move || {
-            // LRCLIB (line-sync) + AMLL (karaoke), digabung dalam satu daftar.
+            let queries = lyrics::parse_query(&query);
+            let (q_title, q_artist) = match query.split_once(" - ") {
+                Some((title, artist)) => (title.trim().to_string(), artist.trim().to_string()),
+                None => (query.clone(), String::new()),
+            };
+            let sources: [(&str, fn(&str) -> Option<Vec<Record>>); 4] = [
+                ("LRCLIB", lyrics::search_records),
+                ("AMLL", lyrics::search_amll),
+                ("NetEase", lyrics::search_netease),
+                ("QQ Music", lyrics::search_qq),
+            ];
+            let (source_tx, source_rx) = mpsc::channel::<(bool, Vec<SearchHit>)>();
+            for (label, search) in sources.iter().copied() {
+                let tx = source_tx.clone();
+                let queries = queries.clone();
+                let q_title = q_title.clone();
+                let q_artist = q_artist.clone();
+                std::thread::spawn(move || {
+                    let mut got_any = false;
+                    let mut hits = Vec::new();
+                    for q in &queries {
+                        if let Some(recs) = search(q) {
+                            got_any = true;
+                            hits.extend(recs.into_iter().map(|rec| {
+                                let score =
+                                    lyrics::score(&rec, &q_title, &q_artist, None, duration);
+                                SearchHit {
+                                    rec,
+                                    source: label.to_string(),
+                                    score,
+                                }
+                            }));
+                        }
+                    }
+                    let _ = tx.send((got_any, hits));
+                });
+            }
+            drop(source_tx);
             let mut got_any = false;
-            let mut list = Vec::new();
-            if let Some(mut r) = lyrics::search_records(&query) {
-                got_any = true;
-                list.append(&mut r);
+            let mut hits = Vec::new();
+            for _ in 0..sources.len() {
+                let Ok((reached, mut list)) = source_rx.recv() else {
+                    break;
+                };
+                got_any |= reached;
+                hits.append(&mut list);
             }
-            if let Some(mut a) = lyrics::search_amll(&query) {
-                got_any = true;
-                list.append(&mut a);
-            }
-            lyrics::rank_records(&mut list, &query, duration);
+            let list = dedup_hits(hits);
             let _ = tx.send((seq, got_any.then_some(list)));
         });
     }
 
     /// Pakai hasil pilihan: simpan ke cache lagu ini lalu tampilkan.
     fn apply_search_pick(&mut self, ctx: &egui::Context) {
-        let Some(rec) = self
+        enum RemoteLyric {
+            Amll(String),
+            Qq(String),
+            Netease(u64),
+        }
+        let Some(hit) = self
             .search_win
             .selected
             .and_then(|i| self.search_win.results.get(i))
@@ -1746,19 +1819,27 @@ impl App {
         else {
             return;
         };
+        let source = hit.source;
+        let rec = hit.rec;
+        let remote = if let Some(id) = rec.amll_id.clone() {
+            Some(RemoteLyric::Amll(id))
+        } else if let Some(mid) = rec.qq_mid.clone() {
+            Some(RemoteLyric::Qq(mid))
+        } else {
+            rec.netease_id.map(RemoteLyric::Netease)
+        };
         // Hasil teks biasa tidak bisa ditampilkan langsung; buka jendela
         // sinkronisasi supaya user bisa menstempel baris sambil lagu berjalan.
-        if rec.synced().is_none() && rec.amll_id.is_none() {
+        if rec.synced().is_none() && remote.is_none() {
             if let Some(plain) = rec.plain() {
                 self.open_sync(plain);
             }
             return;
         }
         let lrc = rec.synced().map(str::to_string);
-        let amll_id = rec.amll_id.clone();
         self.manual = true;
         self.search_win.open = false;
-        if let Some(id) = amll_id {
+        if let Some(remote) = remote {
             self.lyrics.store(Arc::new(Lookup::Loading));
             let seq = self.lookup_gen.fetch_add(1, Ordering::Relaxed);
             let slot = self.lyrics.clone();
@@ -1766,7 +1847,11 @@ impl App {
             let lookup_gen = self.lookup_gen.clone();
             let key = self.current.clone();
             std::thread::spawn(move || {
-                let got = lyrics::fetch_amll_id(&id, key.as_ref());
+                let got = match remote {
+                    RemoteLyric::Amll(id) => lyrics::fetch_amll_id(&id, key.as_ref()),
+                    RemoteLyric::Qq(mid) => lyrics::fetch_qq_id(&mid, key.as_ref()),
+                    RemoteLyric::Netease(id) => lyrics::fetch_netease_id(id, key.as_ref()),
+                };
                 if lookup_gen.load(Ordering::Relaxed) == seq + 1 {
                     slot.store(Arc::new(got));
                     ctx.request_repaint();
@@ -1778,10 +1863,10 @@ impl App {
             return;
         };
         if let Some(key) = &self.current {
-            lyrics::save_manual(key, &lrc, "LRCLIB");
+            lyrics::save_manual(key, &lrc, &source);
         }
         let mut parsed = lyrics::parse_lrc(&lrc);
-        parsed.source = "LRCLIB".into();
+        parsed.source = source;
         self.lyrics
             .store(Arc::new(Lookup::Found(parsed)));
     }
@@ -2704,9 +2789,9 @@ impl App {
                 let status = if self.search_win.busy {
                     "Mencari…".to_string()
                 } else if self.search_win.failed {
-                    "Gagal menghubungi LRCLIB".to_string()
+                    "Gagal menghubungi sumber lirik".to_string()
                 } else {
-                    format!("{count} hasil · LRCLIB + AMLL")
+                    format!("{count} hasil · LRCLIB + AMLL + NetEase + QQ Music")
                 };
                 ui.painter().text(
                     egui::pos2(crow.right() - 16.0, crow.center().y),
@@ -2739,8 +2824,8 @@ impl App {
                     .enumerate()
                     .filter(|(_, r)| match self.search_win.filter {
                         LyricFilter::All => true,
-                        LyricFilter::Synced => r.usable(),
-                        LyricFilter::Plain => r.plain().is_some(),
+                        LyricFilter::Synced => r.rec.usable(),
+                        LyricFilter::Plain => r.rec.plain().is_some(),
                     })
                     .map(|(i, _)| i)
                     .collect();
@@ -2775,7 +2860,7 @@ impl App {
                         .search_win
                         .selected
                         .and_then(|i| self.search_win.results.get(i))
-                        .is_some_and(|r| r.usable() || r.plain().is_some());
+                        .is_some_and(|h| h.rec.usable() || h.rec.plain().is_some());
                     if !do_search && can_apply && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         apply = true;
                     }
@@ -2790,9 +2875,9 @@ impl App {
                     ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
                     if visible.is_empty() {
                         let msg = if self.search_win.busy {
-                            "Mencari di LRCLIB…"
+                            "Mencari di LRCLIB, AMLL, NetEase, QQ Music…"
                         } else if self.search_win.failed {
-                            "Tidak bisa menghubungi LRCLIB. Coba lagi."
+                            "Tidak bisa menghubungi sumber lirik. Coba lagi."
                         } else if self.search_win.results.is_empty() {
                             "Ketik judul atau artis lalu tekan Cari."
                         } else {
@@ -2832,7 +2917,7 @@ impl App {
                         .search_win
                         .selected
                         .and_then(|i| self.search_win.results.get(i))
-                        .map(|r| r.preview())
+                        .map(|r| r.rec.preview())
                         .unwrap_or_default();
 
                     egui::ScrollArea::vertical()
@@ -2886,12 +2971,15 @@ impl App {
                     .search_win
                     .selected
                     .and_then(|i| self.search_win.results.get(i));
-                let plain_only = sel.is_some_and(|r| {
-                    r.synced().is_none() && r.amll_id.is_none() && r.plain().is_some()
+                let plain_only = sel.is_some_and(|h| {
+                    let r = &h.rec;
+                    r.synced().is_none()
+                        && r.amll_id.is_none()
+                        && r.qq_mid.is_none()
+                        && r.netease_id.is_none()
+                        && r.plain().is_some()
                 });
-                let can_apply = sel.is_some_and(|r| {
-                    r.synced().is_some() || r.amll_id.is_some() || r.plain().is_some()
-                });
+                let can_apply = sel.is_some_and(|h| h.rec.usable() || h.rec.plain().is_some());
                 let batal = egui::Rect::from_min_size(
                     egui::pos2(foot.right() - 16.0 - 150.0 - 8.0 - 88.0, foot.center().y - 20.0),
                     egui::vec2(88.0, 40.0),
@@ -5357,6 +5445,34 @@ mod tests {
             lrc_from_stamps(&lines, &stamps),
             "[00:01.23]satu\n[01:05.00]tiga\n"
         );
+    }
+
+    #[test]
+    fn dedup_hits_keeps_highest_score_order() {
+        let hit = |title: &str, artist: &str, source: &str, score: f32| SearchHit {
+            rec: Record {
+                track_name: title.into(),
+                artist_name: artist.into(),
+                album_name: String::new(),
+                duration: 0.0,
+                synced_lyrics: None,
+                plain_lyrics: None,
+                amll_id: None,
+                qq_mid: None,
+                netease_id: None,
+            },
+            source: source.into(),
+            score,
+        };
+        let got = dedup_hits(vec![
+            hit("A", "X", "LRCLIB", 0.6),
+            hit("B", "Y", "QQ Music", 0.9),
+            hit("a", "x", "AMLL", 0.8),
+        ]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].rec.track_name, "B");
+        assert_eq!(got[1].source, "AMLL");
+        assert_eq!(got[1].score, 0.8);
     }
 
     #[test]

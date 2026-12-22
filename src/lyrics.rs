@@ -444,6 +444,34 @@ pub fn parse_track(title_raw: &str, artist_raw: &str) -> (String, String) {
     (title, artist)
 }
 
+/// Pecah kueri bebas jadi variasi: "Judul - Artis" -> ["Judul Artis", "Judul", "Artis"].
+/// Tanpa " - " -> [kueri asli]. Dedup, pertahankan urutan.
+pub fn parse_query(query: &str) -> Vec<String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut raw = Vec::new();
+    if let Some((title, artist)) = q.split_once(" - ") {
+        let (title, artist) = (title.trim(), artist.trim());
+        if !title.is_empty() && !artist.is_empty() {
+            raw.push(format!("{title} {artist}"));
+            raw.push(title.to_string());
+            raw.push(artist.to_string());
+        }
+    }
+    if raw.is_empty() {
+        raw.push(q.to_string());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for s in raw {
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
+            out.push(s);
+        }
+    }
+    out
+}
+
 /// Seperti `parse_track`, plus seri OST yang dipisahkan dari judul mentah
 /// supaya `score` tetap bisa memakainya sebagai pengganti artis kosong.
 pub fn parse_track_full(title_raw: &str, artist_raw: &str) -> (String, String, Option<String>) {
@@ -473,7 +501,7 @@ fn mentions(hint: &str, seg: &str) -> bool {
     seg.chars().count() >= 3 && hint.to_lowercase().contains(&seg)
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Record {
     #[serde(default)]
@@ -491,6 +519,12 @@ pub struct Record {
     /// Hasil pencarian AMLL; liriknya diambil terpisah berdasarkan id ini.
     #[serde(default)]
     pub amll_id: Option<String>,
+    /// Hasil pencarian QQ Music; lirik diambil terpisah berdasarkan songmid.
+    #[serde(default)]
+    pub qq_mid: Option<String>,
+    /// Hasil pencarian NetEase; lirik diambil terpisah berdasarkan id.
+    #[serde(default)]
+    pub netease_id: Option<u64>,
 }
 
 impl Record {
@@ -507,15 +541,24 @@ impl Record {
             .filter(|s| !s.trim().is_empty())
     }
 
-    /// Bisa dipakai overlay: line-sync (synced) atau karaoke AMLL.
+    /// Bisa dipakai overlay: line-sync (synced), karaoke AMLL, atau id sumber lain.
     pub fn usable(&self) -> bool {
-        self.synced().is_some() || self.amll_id.is_some()
+        self.synced().is_some()
+            || self.amll_id.is_some()
+            || self.qq_mid.is_some()
+            || self.netease_id.is_some()
     }
 
     /// Baris untuk panel pratinjau: waktu (kosong untuk teks biasa) + teks.
     pub fn preview(&self) -> Vec<(String, String)> {
         if self.synced().is_none() && self.amll_id.is_some() {
             return vec![(String::new(), "Lirik karaoke dari AMLL".into())];
+        }
+        if self.synced().is_none() && self.qq_mid.is_some() {
+            return vec![(String::new(), "Lirik QQ Music diambil saat dipilih".into())];
+        }
+        if self.synced().is_none() && self.netease_id.is_some() {
+            return vec![(String::new(), "Lirik NetEase diambil saat dipilih".into())];
         }
         if let Some(lrc) = self.synced() {
             return parse_lrc(lrc)
@@ -606,7 +649,7 @@ fn series_match(rec: &Record, series: &str) -> f32 {
 /// (bisa sedikit di atas 1.0). Artis kosong + ada seri OST → seri menggantikan
 /// artis; artis & seri kosong → judul 0.75 / durasi 0.25. Durasi/record tak
 /// diketahui → komponennya dibuang dan bobot dinormalisasi ulang.
-fn score(
+pub fn score(
     rec: &Record,
     title: &str,
     artist: &str,
@@ -828,9 +871,29 @@ fn agent() -> ureq::Agent {
 }
 
 fn request(agent: &ureq::Agent, url: &str) -> Option<(u16, String)> {
+    request_with(agent, url, None)
+}
+
+fn request_with_referer(
+    agent: &ureq::Agent,
+    url: &str,
+    referer: &str,
+) -> Option<(u16, String)> {
+    request_with(agent, url, Some(referer))
+}
+
+fn request_with(
+    agent: &ureq::Agent,
+    url: &str,
+    referer: Option<&str>,
+) -> Option<(u16, String)> {
     let mut retried = false;
     loop {
-        let resp = agent.get(url).call().ok()?;
+        let mut req = agent.get(url);
+        if let Some(referer) = referer {
+            req = req.header("Referer", referer);
+        }
+        let resp = req.call().ok()?;
         let status = resp.status().as_u16();
         if status == 429 && !retried {
             retried = true;
@@ -915,6 +978,7 @@ const PROVIDERS: &[(&str, Provider)] = &[
     ("LRCLIB", lrclib_get),
     ("LRCLIB", lrclib_search),
     ("Netease", netease_get),
+    ("QQ Music", qq_get),
 ];
 
 fn search_query(key: &TrackKey) -> String {
@@ -1123,6 +1187,26 @@ struct NeteaseResult {
 #[derive(Deserialize)]
 struct NeteaseSong {
     id: u64,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, alias = "ar")]
+    artists: Vec<NeteaseArtist>,
+    #[serde(default, alias = "al")]
+    album: Option<NeteaseAlbum>,
+    #[serde(default, alias = "dt")]
+    duration: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct NeteaseArtist {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NeteaseAlbum {
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1150,6 +1234,62 @@ fn netease_lrc(body: &str) -> Option<String> {
         .lrc?
         .lyric
         .filter(|s| !s.trim().is_empty())
+}
+
+fn parse_netease_search(body: &str) -> Option<Vec<Record>> {
+    let songs = serde_json::from_str::<NeteaseSearch>(body)
+        .ok()?
+        .result?
+        .songs?;
+    Some(
+        songs
+            .into_iter()
+            .filter_map(|song| {
+                let track_name = song.name?.trim().to_string();
+                if track_name.is_empty() {
+                    return None;
+                }
+                let artist_name = song
+                    .artists
+                    .iter()
+                    .filter_map(|a| a.name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let album_name = song
+                    .album
+                    .and_then(|a| a.name)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                Some(Record {
+                    track_name,
+                    artist_name,
+                    album_name,
+                    duration: song.duration.unwrap_or(0) as f64 / 1000.0,
+                    synced_lyrics: None,
+                    plain_lyrics: None,
+                    amll_id: None,
+                    qq_mid: None,
+                    netease_id: Some(song.id),
+                })
+            })
+            .collect(),
+    )
+}
+
+pub fn search_netease(query: &str) -> Option<Vec<Record>> {
+    let agent = agent();
+    let url = format!(
+        "https://music.163.com/api/cloudsearch/pc?s={}&type=1&offset=0&limit=10",
+        enc(query)
+    );
+    let (status, body) = request(&agent, &url)?;
+    if status != 200 {
+        return None;
+    }
+    parse_netease_search(&body)
 }
 
 fn netease_get(agent: &ureq::Agent, key: &TrackKey) -> (bool, Option<String>) {
@@ -1329,10 +1469,249 @@ pub fn search_amll(query: &str) -> Option<Vec<Record>> {
                     synced_lyrics: None,
                     plain_lyrics: None,
                     amll_id: Some(id),
+                    qq_mid: None,
+                    netease_id: None,
                 })
             })
             .collect(),
     )
+}
+
+fn qq_search_url(query: &str) -> String {
+    format!(
+        "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key={}&format=json&g_tk=5381",
+        enc(query)
+    )
+}
+
+fn qq_lyric_url(mid: &str) -> String {
+    format!(
+        "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={}&format=json&nobase64=1&g_tk=5381",
+        enc(mid)
+    )
+}
+
+fn parse_qq_search(body: &str) -> Option<Vec<Record>> {
+    let json: serde_json::Value = serde_json::from_str(body).ok()?;
+    let list = json
+        .pointer("/data/song/itemlist")
+        .or_else(|| json.pointer("/data/song/list"))?
+        .as_array()?;
+    Some(
+        list.iter()
+            .filter_map(|it| {
+                let text = |v: Option<&serde_json::Value>| {
+                    v.and_then(|v| v.as_str()).unwrap_or("").trim().to_string()
+                };
+                let mid = text(it.get("songmid").or_else(|| it.get("mid")));
+                let track_name = text(
+                    it.get("songname")
+                        .or_else(|| it.get("name"))
+                        .or_else(|| it.get("title")),
+                );
+                if mid.is_empty() || track_name.is_empty() {
+                    return None;
+                }
+                let artist_name = match it.get("singer").or_else(|| it.get("singers")) {
+                    Some(serde_json::Value::Array(list)) => list
+                        .iter()
+                        .filter_map(|s| s.get("name").and_then(|n| n.as_str()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    Some(serde_json::Value::String(s)) => s.trim().to_string(),
+                    _ => String::new(),
+                };
+                let mut album_name = text(it.get("albumname"));
+                if album_name.is_empty() {
+                    album_name = text(it.get("album").and_then(|a| a.get("name")));
+                }
+                let duration = it
+                    .get("interval")
+                    .and_then(|v| v.as_f64())
+                    .or_else(|| it.get("duration").and_then(|v| v.as_f64()))
+                    .unwrap_or(0.0);
+                Some(Record {
+                    track_name,
+                    artist_name,
+                    album_name,
+                    duration,
+                    synced_lyrics: None,
+                    plain_lyrics: None,
+                    amll_id: None,
+                    qq_mid: Some(mid),
+                    netease_id: None,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn parse_qq_lyric(body: &str) -> Option<String> {
+    let json: serde_json::Value = serde_json::from_str(body).ok()?;
+    let raw = json
+        .get("lyric")
+        .or_else(|| json.get("lyric_t"))
+        .and_then(|v| v.as_str())?;
+    let text = decode_entities(raw)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim()
+        .to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn decode_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while let Some(pos) = s[i..].find('&') {
+        let start = i + pos;
+        out.push_str(&s[i..start]);
+        let rest = &s[start..];
+        let Some(end) = rest
+            .char_indices()
+            .skip(1)
+            .take(10)
+            .find(|&(_, c)| c == ';')
+            .map(|(idx, _)| idx)
+        else {
+            out.push('&');
+            i = start + 1;
+            continue;
+        };
+        let ent = &rest[1..end];
+        let decoded = match ent {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" | "#39" => Some('\''),
+            _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+            }
+            _ if ent.starts_with('#') => {
+                ent[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
+            _ => None,
+        };
+        if let Some(c) = decoded {
+            out.push(c);
+            i = start + end + 1;
+        } else {
+            out.push('&');
+            i = start + 1;
+        }
+    }
+    out.push_str(&s[i..]);
+    out
+}
+
+fn qq_search_agent(agent: &ureq::Agent, query: &str) -> (bool, Option<Vec<Record>>) {
+    let Some((status, body)) =
+        request_with_referer(agent, &qq_search_url(query), "https://y.qq.com/")
+    else {
+        return (false, None);
+    };
+    if status != 200 {
+        return (true, None);
+    }
+    (true, parse_qq_search(&body))
+}
+
+pub fn search_qq(query: &str) -> Option<Vec<Record>> {
+    qq_search_agent(&agent(), query).1
+}
+
+fn qq_get(agent: &ureq::Agent, key: &TrackKey) -> (bool, Option<String>) {
+    let (mut reached, mut recs) = qq_search_agent(agent, &search_query(key));
+    if recs.as_ref().is_none_or(|r| r.is_empty()) && !key.artist.is_empty() {
+        let (r, found) = qq_search_agent(agent, &key.title);
+        reached |= r;
+        recs = found;
+    }
+    if !reached {
+        return (false, None);
+    }
+    let Some(recs) = recs else {
+        return (true, None);
+    };
+    let best = recs
+        .iter()
+        .filter(|r| title_match(r, &key.title) > 0.0)
+        .map(|r| {
+            (
+                score(r, &key.title, &key.artist, key.series.as_deref(), key.duration_s),
+                r,
+            )
+        })
+        .filter(|(s, _)| *s >= 0.5)
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, r)| r);
+    let Some(mid) = best.and_then(|r| r.qq_mid.as_deref()) else {
+        return (true, None);
+    };
+    let Some((status, body)) = request_with_referer(agent, &qq_lyric_url(mid), "https://y.qq.com/")
+    else {
+        return (true, None);
+    };
+    if status != 200 {
+        return (true, None);
+    }
+    (true, parse_qq_lyric(&body))
+}
+
+/// Ambil lirik NetEase berdasarkan id hasil pencarian. Bila `save_for` ada,
+/// simpan juga sebagai lirik manual supaya pilihan user bertahan.
+pub fn fetch_netease_id(id: u64, save_for: Option<&TrackKey>) -> Lookup {
+    let agent = agent();
+    let url = format!("https://music.163.com/api/song/lyric?id={id}&lv=1&kv=1&tv=-1");
+    let Some((status, body)) = request(&agent, &url) else {
+        return Lookup::Failed;
+    };
+    if status != 200 {
+        return Lookup::Missing;
+    }
+    let Some(lrc) = netease_lrc(&body) else {
+        return Lookup::Missing;
+    };
+    match parse_checked(&lrc) {
+        Some(mut l) => {
+            if let Some(key) = save_for {
+                save_manual(key, &lrc, "NetEase");
+            }
+            l.source = "NetEase".into();
+            Lookup::Found(l)
+        }
+        None => Lookup::Missing,
+    }
+}
+
+/// Ambil lirik QQ Music berdasarkan songmid. Bila `save_for` ada, simpan juga
+/// sebagai lirik manual supaya pilihan user bertahan.
+pub fn fetch_qq_id(mid: &str, save_for: Option<&TrackKey>) -> Lookup {
+    let agent = agent();
+    let Some((status, body)) =
+        request_with_referer(&agent, &qq_lyric_url(mid), "https://y.qq.com/")
+    else {
+        return Lookup::Failed;
+    };
+    if status != 200 {
+        return Lookup::Missing;
+    }
+    let Some(lrc) = parse_qq_lyric(&body) else {
+        return Lookup::Missing;
+    };
+    match parse_checked(&lrc) {
+        Some(mut l) => {
+            if let Some(key) = save_for {
+                save_manual(key, &lrc, "QQ Music");
+            }
+            l.source = "QQ Music".into();
+            Lookup::Found(l)
+        }
+        None => Lookup::Missing,
+    }
 }
 
 /// Ambil TTML AMLL berdasarkan id hasil pencarian. Bila `save_for` ada,
@@ -2187,6 +2566,94 @@ mod tests {
         let lyric = r#"{"lrc":{"lyric":"[00:01.000] hi"}}"#;
         assert_eq!(netease_lrc(lyric).as_deref(), Some("[00:01.000] hi"));
         assert_eq!(netease_lrc(r#"{"lrc":{"lyric":""}}"#), None);
+    }
+
+    #[test]
+    fn parse_query_memecah_judul_artis() {
+        assert_eq!(
+            parse_query("Judul - Artis"),
+            vec!["Judul Artis", "Judul", "Artis"]
+        );
+        assert_eq!(parse_query("Judul"), vec!["Judul"]);
+        assert_eq!(
+            parse_query("a - b - c"),
+            vec!["a b - c", "a", "b - c"]
+        );
+        assert_eq!(
+            parse_query("  Judul - Artis  "),
+            vec!["Judul Artis", "Judul", "Artis"]
+        );
+        assert_eq!(parse_query("Sama - Sama"), vec!["Sama Sama", "Sama"]);
+        assert!(parse_query("   ").is_empty());
+    }
+
+    #[test]
+    fn parse_netease_search_keeps_fields_for_list() {
+        let body = r#"{"result":{"songs":[
+            {"id":1,"name":"Butterfly","ar":[{"name":"Kouji Wada"},{"name":"A"}],"al":{"name":"Digimon"},"dt":205000},
+            {"id":2,"name":"GO!!!","artists":[{"name":"FLOW"}],"album":{"name":"Naruto"},"duration":239000},
+            {"id":3,"name":"","ar":[]}
+        ]}}"#;
+        let recs = parse_netease_search(body).expect("bentuk respons valid");
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].track_name, "Butterfly");
+        assert_eq!(recs[0].artist_name, "Kouji Wada, A");
+        assert_eq!(recs[0].album_name, "Digimon");
+        assert_eq!(recs[0].duration, 205.0);
+        assert_eq!(recs[0].netease_id, Some(1));
+        assert_eq!(recs[1].track_name, "GO!!!");
+        assert_eq!(recs[1].artist_name, "FLOW");
+        assert_eq!(recs[1].album_name, "Naruto");
+        assert_eq!(recs[1].duration, 239.0);
+        assert_eq!(recs[1].netease_id, Some(2));
+        assert_eq!(parse_netease_search("{}"), None);
+    }
+
+    #[test]
+    fn parse_qq_search_maps_song_list() {
+        let body = r#"{"code":0,"data":{"song":{"list":[
+            {"songmid":"0039MnYb0qxYhV","songname":"Butterfly","singer":[{"name":"Kouji Wada"}],"albumname":"Digimon","interval":205},
+            {"mid":"m2","name":"GO!!!","singer":[{"name":"FLOW"}],"album":{"name":"Naruto"},"interval":239},
+            {"songmid":"m3","songname":"","singer":[]}
+        ]}}}"#;
+        let recs = parse_qq_search(body).expect("bentuk respons valid");
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].track_name, "Butterfly");
+        assert_eq!(recs[0].artist_name, "Kouji Wada");
+        assert_eq!(recs[0].album_name, "Digimon");
+        assert_eq!(recs[0].duration, 205.0);
+        assert_eq!(recs[0].qq_mid.as_deref(), Some("0039MnYb0qxYhV"));
+        assert_eq!(recs[1].track_name, "GO!!!");
+        assert_eq!(recs[1].artist_name, "FLOW");
+        assert_eq!(recs[1].album_name, "Naruto");
+        assert_eq!(recs[1].qq_mid.as_deref(), Some("m2"));
+        assert_eq!(parse_qq_search("{}"), None);
+
+        let smartbox = r#"{"code":0,"data":{"song":{"itemlist":[
+            {"docid":"1787696","id":"1787696","mid":"001sEbhd0t63wN","name":"Butter-Fly","singer":"和田光司"}
+        ]}}}"#;
+        let recs = parse_qq_search(smartbox).expect("bentuk smartbox valid");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].track_name, "Butter-Fly");
+        assert_eq!(recs[0].artist_name, "和田光司");
+        assert_eq!(recs[0].qq_mid.as_deref(), Some("001sEbhd0t63wN"));
+    }
+
+    #[test]
+    fn parse_qq_lyric_decodes_entities() {
+        let body = r#"{"retcode":0,"lyric":"[00:01.00] halo&#10;[00:02.00] &amp; dunia&#39;s"}"#;
+        assert_eq!(
+            parse_qq_lyric(body).as_deref(),
+            Some("[00:01.00] halo\n[00:02.00] & dunia's")
+        );
+        let body = r#"{"retcode":0,"lyric_t":"[00:03.00] teks"}"#;
+        assert_eq!(parse_qq_lyric(body).as_deref(), Some("[00:03.00] teks"));
+        let body = r#"{"retcode":0,"lyric":"[00:01.00] &日本語です"}"#;
+        assert_eq!(
+            parse_qq_lyric(body).as_deref(),
+            Some("[00:01.00] &日本語です")
+        );
+        assert_eq!(parse_qq_lyric(r#"{"retcode":-1,"lyric":""}"#), None);
     }
 
     #[test]
