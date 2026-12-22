@@ -10,7 +10,7 @@ mod ttml;
 mod update;
 
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -849,6 +849,42 @@ struct SearchHit {
     score: f32,
 }
 
+/// Pesan dari thread pencarian: progres per sumber/variasi lalu hasil akhir.
+enum SearchMsg {
+    Progress { seq: u64, step: usize, total: usize, label: String },
+    Done { seq: u64, hits: Option<Vec<SearchHit>> },
+}
+
+/// Terapkan pesan dari thread pencarian ke state jendela. Pesan dengan `seq`
+/// yang sudah basi dibuang: hasil lama tidak boleh menimpa lagu aktif.
+fn apply_search_msg(w: &mut SearchWin, cur_gen: u64, msg: SearchMsg) {
+    match msg {
+        SearchMsg::Progress { seq, step, total, label } if seq == cur_gen => {
+            // Waktu mulai dipertahankan dari langkah pertama supaya hitungan
+            // berjalan tidak reset tiap langkah.
+            let start = w.progress.as_ref().map(|p| p.3).unwrap_or_else(Instant::now);
+            w.progress = Some((label, step, total, start));
+        }
+        SearchMsg::Done { seq, hits } if seq == cur_gen => {
+            w.busy = false;
+            w.progress = None;
+            match hits {
+                Some(list) => {
+                    w.failed = false;
+                    w.selected = (!list.is_empty()).then_some(0);
+                    w.results = list;
+                }
+                None => {
+                    w.failed = true;
+                    w.selected = None;
+                    w.results.clear();
+                }
+            }
+        }
+        _ => {} // seq basi -> buang
+    }
+}
+
 /// Urutkan skor menurun lalu buang duplikat judul+artis (case-insensitive).
 fn dedup_hits(mut hits: Vec<SearchHit>) -> Vec<SearchHit> {
     hits.sort_by(|a, b| {
@@ -1142,10 +1178,13 @@ struct App {
     editor: EditorWin,
     /// Ketukan pertama tombol bersihkan cache di menu (konfirmasi dua ketuk).
     clear_armed: Option<Instant>,
-    search_tx: Sender<(u64, Option<Vec<SearchHit>>)>,
-    search_rx: Receiver<(u64, Option<Vec<SearchHit>>)>,
+    search_tx: Sender<SearchMsg>,
+    search_rx: Receiver<SearchMsg>,
     /// Nomor pencarian terakhir; hasil dengan nomor lama dibuang.
     search_gen: u64,
+    /// Set true untuk membatalkan pencarian berjalan; thread memeriksanya
+    /// di antara sumber/variasi.
+    search_cancel: Arc<AtomicBool>,
     update_tx: Sender<update::Event>,
     update_rx: Receiver<update::Event>,
     update: UpdateState,
@@ -1200,6 +1239,8 @@ struct SearchWin {
     busy: bool,
     failed: bool,
     focus: bool,
+    /// Progres terakhir: (label, step, total, waktu mulai pencarian).
+    progress: Option<(String, usize, usize, Instant)>,
     /// Posisi awal hanya dikirim sekali; setelah itu user bebas menggeser.
     placed: bool,
 }
@@ -1215,6 +1256,7 @@ impl Default for SearchWin {
             busy: false,
             failed: false,
             focus: false,
+            progress: None,
             placed: false,
         }
     }
@@ -1418,6 +1460,7 @@ impl App {
             search_tx,
             search_rx,
             search_gen: 0,
+            search_cancel: Arc::new(AtomicBool::new(false)),
             update_tx,
             update_rx,
             update: UpdateState::Checking,
@@ -1733,6 +1776,7 @@ impl App {
         w.selected = None;
         w.busy = false;
         w.failed = false;
+        w.progress = None;
         let has_query = !w.query.is_empty();
         // Jendela tidak kosong saat dibuka: langsung cari lagu yang diputar.
         if has_query {
@@ -1747,9 +1791,12 @@ impl App {
         }
         self.search_win.busy = true;
         self.search_win.failed = false;
+        self.search_win.progress = None;
         self.search_gen = self.search_gen.wrapping_add(1);
         let seq = self.search_gen;
         let tx = self.search_tx.clone();
+        let cancel = self.search_cancel.clone();
+        self.search_cancel.store(false, Ordering::Relaxed);
         let duration = self.current.as_ref().and_then(|k| k.duration_s);
         std::thread::spawn(move || {
             let queries = lyrics::parse_query(&query);
@@ -1763,44 +1810,41 @@ impl App {
                 ("NetEase", lyrics::search_netease),
                 ("QQ Music", lyrics::search_qq),
             ];
-            let (source_tx, source_rx) = mpsc::channel::<(bool, Vec<SearchHit>)>();
-            for (label, search) in sources.iter().copied() {
-                let tx = source_tx.clone();
-                let queries = queries.clone();
-                let q_title = q_title.clone();
-                let q_artist = q_artist.clone();
-                std::thread::spawn(move || {
-                    let mut got_any = false;
-                    let mut hits = Vec::new();
-                    for q in &queries {
-                        if let Some(recs) = search(q) {
-                            got_any = true;
-                            hits.extend(recs.into_iter().map(|rec| {
-                                let score =
-                                    lyrics::score(&rec, &q_title, &q_artist, None, duration);
-                                SearchHit {
-                                    rec,
-                                    source: label.to_string(),
-                                    score,
-                                }
-                            }));
-                        }
-                    }
-                    let _ = tx.send((got_any, hits));
-                });
-            }
-            drop(source_tx);
+            // Langkah = sumber × variasi kueri, dicari berurutan supaya bisa
+            // melapor progres dan berhenti di antara langkah.
+            let total = sources.len() * queries.len().max(1);
+            let mut step = 0;
             let mut got_any = false;
             let mut hits = Vec::new();
-            for _ in 0..sources.len() {
-                let Ok((reached, mut list)) = source_rx.recv() else {
-                    break;
-                };
-                got_any |= reached;
-                hits.append(&mut list);
+            for (label, search) in sources.iter().copied() {
+                for q in &queries {
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(SearchMsg::Done { seq, hits: None });
+                        return;
+                    }
+                    step += 1;
+                    let _ = tx.send(SearchMsg::Progress {
+                        seq,
+                        step,
+                        total,
+                        label: format!("{label} · {q}"),
+                    });
+                    if let Some(recs) = search(q) {
+                        got_any = true;
+                        hits.extend(recs.into_iter().map(|rec| {
+                            let score =
+                                lyrics::score(&rec, &q_title, &q_artist, None, duration);
+                            SearchHit {
+                                rec,
+                                source: label.to_string(),
+                                score,
+                            }
+                        }));
+                    }
+                }
             }
             let list = dedup_hits(hits);
-            let _ = tx.send((seq, got_any.then_some(list)));
+            let _ = tx.send(SearchMsg::Done { seq, hits: got_any.then_some(list) });
         });
     }
 
@@ -2760,7 +2804,12 @@ impl App {
                     egui::pos2(input.right() + 10.0, inner.top()),
                     inner.max,
                 );
-                if pill(ui, "sw-cari", btn_rect, "Cari", MINT, ON_MINT, true) {
+                if self.search_win.busy {
+                    // Saat mencari, tombol Cari menjadi Stop: batalkan pencarian.
+                    if pill(ui, "sw-stop", btn_rect, "Stop", MENU_HOVER, FG, true) {
+                        self.search_cancel.store(true, Ordering::Relaxed);
+                    }
+                } else if pill(ui, "sw-cari", btn_rect, "Cari", MINT, ON_MINT, true) {
                     do_search = true;
                 }
 
@@ -2787,7 +2836,12 @@ impl App {
                 }
                 let count = self.search_win.results.len();
                 let status = if self.search_win.busy {
-                    "Mencari…".to_string()
+                    match &self.search_win.progress {
+                        Some((label, step, total, start)) => {
+                            format!("Mencari… {label} · {step}/{total} · {:.0}s", start.elapsed().as_secs_f32())
+                        }
+                        None => "Mencari…".to_string(),
+                    }
                 } else if self.search_win.failed {
                     "Gagal menghubungi sumber lirik".to_string()
                 } else {
@@ -5007,24 +5061,8 @@ impl eframe::App for App {
         while let Ok(s) = self.rx.try_recv() {
             self.on_snapshot(&ctx, s);
         }
-        while let Ok((seq, r)) = self.search_rx.try_recv() {
-            if seq != self.search_gen {
-                continue;
-            }
-            let w = &mut self.search_win;
-            w.busy = false;
-            match r {
-                Some(list) => {
-                    w.failed = false;
-                    w.selected = (!list.is_empty()).then_some(0);
-                    w.results = list;
-                }
-                None => {
-                    w.failed = true;
-                    w.selected = None;
-                    w.results.clear();
-                }
-            }
+        while let Ok(msg) = self.search_rx.try_recv() {
+            apply_search_msg(&mut self.search_win, self.search_gen, msg);
         }
         while let Ok(ev) = self.update_rx.try_recv() {
             match ev {
@@ -5339,6 +5377,48 @@ mod tests {
             .collect();
         assert_eq!(join_lines(&tokens, &[1, 3]), vec!["a", "bc", "de"]);
         assert_eq!(join_lines(&tokens, &[]), vec!["abcde"]);
+    }
+
+    #[test]
+    fn stale_search_done_does_not_overwrite() {
+        let mut w = SearchWin::default();
+        w.busy = true;
+        w.results.push(SearchHit {
+            rec: Record::default(),
+            source: "lama".into(),
+            score: 1.0,
+        });
+        w.selected = Some(0);
+        // Done dengan seq basi: state jendela tidak berubah.
+        apply_search_msg(&mut w, 2, SearchMsg::Done { seq: 1, hits: None });
+        assert!(w.busy);
+        assert_eq!(w.results.len(), 1);
+        // Done dengan seq aktif dan hasil kosong: gagal + bersih.
+        apply_search_msg(&mut w, 2, SearchMsg::Done { seq: 2, hits: None });
+        assert!(!w.busy);
+        assert!(w.failed);
+        assert!(w.results.is_empty());
+        assert_eq!(w.selected, None);
+    }
+
+    #[test]
+    fn cancel_done_clears_busy_and_progress() {
+        let mut w = SearchWin::default();
+        w.busy = true;
+        w.progress = Some(("LRCLIB · q".into(), 1, 8, Instant::now()));
+        // Thread batal mengirim Done tanpa hasil; busy berhenti, progres hilang.
+        apply_search_msg(&mut w, 7, SearchMsg::Done { seq: 7, hits: None });
+        assert!(!w.busy);
+        assert!(w.progress.is_none());
+        // Progres dengan seq basi tidak menyentuh progres milik pencarian baru.
+        w.progress = Some(("baru".into(), 1, 4, Instant::now()));
+        apply_search_msg(&mut w, 8, SearchMsg::Progress {
+            seq: 7,
+            step: 2,
+            total: 4,
+            label: "basi".into(),
+        });
+        assert_eq!(w.progress.as_ref().unwrap().0, "baru");
     }
 
     #[test]

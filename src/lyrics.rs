@@ -527,6 +527,22 @@ pub struct Record {
     pub netease_id: Option<u64>,
 }
 
+impl Default for Record {
+    fn default() -> Self {
+        Self {
+            track_name: String::new(),
+            artist_name: String::new(),
+            album_name: String::new(),
+            duration: 0.0,
+            synced_lyrics: None,
+            plain_lyrics: None,
+            amll_id: None,
+            qq_mid: None,
+            netease_id: None,
+        }
+    }
+}
+
 impl Record {
     /// Lirik yang bisa dipakai overlay: hanya yang punya timestamp.
     pub fn synced(&self) -> Option<&str> {
