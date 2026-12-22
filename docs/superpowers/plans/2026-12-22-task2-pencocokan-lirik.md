@@ -42,7 +42,8 @@ generik.
 - Series cocok = kata series muncul di `track_name`/`album_name`/`artist_name`.
 - Durasi tak diketahui → komponen durasi dibuang, bobot dinormalisasi ulang.
 - Ambang auto-fetch: skor < 0.5 **atau** tidak ada kata judul yang cocok → tolak.
-- Pencocokan kata memakai kata utuh (tanda baca diabaikan), bukan substring.
+- Pencocokan kata memakai kata utuh (tanda baca diabaikan), bukan substring;
+  kata ≥ 4 huruf boleh cocok sebagai bagian kata.
 
 ## Task 1 — `parse_ost_title`
 
@@ -127,7 +128,7 @@ pub fn rank_records(records: &mut [Record], query: &str, duration_s: Option<u64>
 
 ## Verifikasi
 
-- `cargo test` → 89 lolos, 0 gagal, 1 ignored (butuh jaringan).
+- `cargo test` → 90 lolos, 0 gagal, 1 ignored (butuh jaringan).
 - `cargo check`, `cargo build --release --target-dir "D:\floating-lyrics\target"`.
 
 ## Risiko / yang belum dicek

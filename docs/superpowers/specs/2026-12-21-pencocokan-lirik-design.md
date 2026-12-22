@@ -84,7 +84,9 @@ Ganti `rank_records` dan `pick_best` dengan satu fungsi skor:
 - seri cocok ke `title`/`album`/`artist` (kata seri muncul di salah satunya).
 - durasi tidak diketahui → komponen durasi dihilangkan, bobot dinormalkan.
 - pencocokan kata memakai kata utuh (tanda baca diabaikan, `GO!!!` → `go`),
-  bukan substring, supaya kata pendek seperti "go" tidak cocok dengan "goodbye".
+  bukan substring, supaya kata pendek seperti "go" tidak cocok dengan "goodbye";
+  kata ≥ 4 huruf boleh cocok sebagai bagian kata (judul CJK/panjang yang dipotong
+  berbeda).
 - skor dasar 0..1; bonus synced membuat maksimum 1.03. Tampilan skor (Task 5)
   memakai `min(skor, 1.0)`.
 
@@ -133,6 +135,6 @@ parameter query `track_name`/`artist_name`. Tidak ada logika ranking ganda.
   kata lain; tanda baca tidak menghalangi.
 - Kasus nyata: `Digimon OST - Butterfly` (lewat `parse_track_full` sampai
   `pick_best`) dan `FLOW - GO!!! Special Anime Movie`.
-- `cargo test` (89 test hijau, 1 ignored butuh jaringan), `cargo check`,
+- `cargo test` (90 test hijau, 1 ignored butuh jaringan), `cargo check`,
   `cargo build --release`.
 
