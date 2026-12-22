@@ -2,7 +2,7 @@
 
 Sumber analisis: `C:\Users\PONDOK\Downloads\Ektensii\Ektensii`
 (README, `docs/matching.md`, `docs/roadmap.md`, CHANGELOG, `content.js`, `lib/`).
-Status: Task 1 selesai (diverifikasi di kode, 2026-12-21). Task 2–6 backlog; Task 7 ditunda; Task 8 spec dibuat; Task 9 spec dibuat; Task 10 audit selesai (tidak ada perubahan).
+Status: Task 1 selesai (diverifikasi di kode, 2026-12-21). Task 2 selesai (2026-12-22, branch `feat/pencocokan-lirik-berbobot`, menunggu push). Task 3–6 backlog; Task 7 ditunda; Task 8 spec dibuat; Task 9 spec dibuat; Task 10 audit selesai (tidak ada perubahan).
 
 ## Sudah ada di desktop (jangan diadopsi ulang)
 
@@ -43,22 +43,31 @@ menghapus lirik manual karena tersimpan di file cache yang sama, tanpa konfirmas
 
 Estimasi: 1–2 jam.
 
-## Task 2 — Pencocokan lirik lebih akurat
+## Task 2 — Pencocokan lirik lebih akurat ✅ selesai (2026-12-22)
+
+Plan: `docs/superpowers/plans/2026-12-22-task2-pencocokan-lirik.md`,
+spec: `docs/superpowers/specs/2026-12-21-pencocokan-lirik-design.md`.
 
 Masalah: ranking desktop hanya hitung kata + durasi terdekat; `lrclib_search`
 memilih durasi terdekat tanpa cek judul/artis; belum ada ambang minimum.
 
 1. Port `parseOstTitle`: `Digimon OST - Butterfly`, `Butterfly - Digimon OST`,
    `Butterfly (Digimon OST)` → judul + seri. Penanda OST/Soundtrack/Theme Song.
+   Dipanggil di `parse_track_full` sebelum `clean_title` (seri ikut ke
+   `TrackKey.series`) karena `clean_title` sudah memecah pola tersebut.
 2. Port `parseChannelArtist`: channel generik (`Animania Soundtrack`, `Anime OST`,
    `Various Artists`) bukan artis; channel resmi (`FLOW Official YouTube Channel`,
    `FLOW - Topic`, `ArianaGrandeVEVO`) → nama artis.
 3. Skor berbobot: judul 50% / artis 25% / durasi 25% (artis kosong + seri:
    seri 25%; artis & seri kosong: judul 75% / durasi 25%); bonus synced +0.03;
    durasi ≤ 2 dtk penuh, ≥ 15 dtk nol; seri cocok ke judul/album/artis.
-4. Ambang minimum 0,5 untuk pencarian otomatis; di bawah itu = tidak ditemukan.
-5. Pakai skor yang sama di provider cadangan dan pencarian manual.
-6. Test kasus nyata: `Digimon OST - Butterfly` dan `FLOW - GO!!! Special Anime Movie`.
+4. Ambang minimum 0,5 untuk pencarian otomatis + syarat judul cocok minimal satu
+   kata; di bawah itu = tidak ditemukan.
+5. Pakai skor yang sama di pencarian manual dan `lrclib_search`. Provider yang
+   mencari berdasarkan nama (Boidu/AMLL/LRCMux/dll) tidak diskor karena hanya
+   mengembalikan lrc, bukan daftar record.
+6. Test kasus nyata: `Digimon OST - Butterfly` (end-to-end lewat `parse_track_full`)
+   dan `FLOW - GO!!! Special Anime Movie`.
 
 Estimasi: 1–2 jam + test.
 
