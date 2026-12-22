@@ -413,9 +413,18 @@ fn split_camel(s: &str) -> String {
 /// membalik urutan ("Judul - Artis (Lyrics)"). Kalau segmen kedua cocok dengan
 /// nama artis SMTC, tukar supaya judul dan artis tidak tertukar.
 pub fn parse_track(title_raw: &str, artist_raw: &str) -> (String, String) {
-    let (title, from_title) = clean_title(title_raw);
+    let (title, artist, _) = parse_track_full(title_raw, artist_raw);
+    (title, artist)
+}
+
+/// Seperti `parse_track`, plus seri OST yang dipisahkan dari judul mentah
+/// supaya `score` tetap bisa memakainya sebagai pengganti artis kosong.
+pub fn parse_track_full(title_raw: &str, artist_raw: &str) -> (String, String, Option<String>) {
+    let (ost_title, series) = parse_ost_title(title_raw);
+    let raw = if series.is_some() { ost_title.as_str() } else { title_raw };
+    let (title, from_title) = clean_title(raw);
     let hint = parse_channel_artist(artist_raw);
-    match (from_title, hint) {
+    let (title, artist) = match (from_title, hint) {
         (Some(first), Some(hint)) => {
             if mentions(&hint, &title) && !mentions(&hint, &first) {
                 (first, title)
@@ -426,7 +435,8 @@ pub fn parse_track(title_raw: &str, artist_raw: &str) -> (String, String) {
         (Some(first), None) => (title, first),
         (None, Some(hint)) => (title, hint),
         (None, None) => (title, String::new()),
-    }
+    };
+    (title, artist, series)
 }
 
 /// Nama artis SMTC menyebut segmen ini? Minimal 3 huruf supaya kata pendek
@@ -558,8 +568,15 @@ fn series_match(rec: &Record, series: &str) -> f32 {
 /// (bisa sedikit di atas 1.0). Artis kosong + ada seri OST → seri menggantikan
 /// artis; artis & seri kosong → judul 0.75 / durasi 0.25. Durasi/record tak
 /// diketahui → komponennya dibuang dan bobot dinormalisasi ulang.
-fn score(rec: &Record, title: &str, artist: &str, duration_s: Option<u64>) -> f32 {
-    let (q_title, series) = parse_ost_title(title);
+fn score(
+    rec: &Record,
+    title: &str,
+    artist: &str,
+    series: Option<&str>,
+    duration_s: Option<u64>,
+) -> f32 {
+    let (q_title, own_series) = parse_ost_title(title);
+    let series = series.or(own_series.as_deref());
     let no_artist = artist.trim().is_empty();
     let title_w = if no_artist && series.is_none() {
         0.75
@@ -586,14 +603,28 @@ fn score(rec: &Record, title: &str, artist: &str, duration_s: Option<u64>) -> f3
     s
 }
 
-/// Auto-fetch: skor tertinggi di antara record bersinkron; tolak skor < 0.5.
+/// Auto-fetch: skor tertinggi di antara record bersinkron; seri skor → durasi
+/// terdekat (kalau diketahui), lalu yang lebih awal; tolak skor < 0.5.
 pub fn pick_best(records: &[Record], key: &TrackKey) -> Option<Record> {
+    let dist = |r: &Record| match key.duration_s {
+        Some(d) if r.duration > 0.0 => (r.duration - d as f64).abs(),
+        _ => f64::INFINITY,
+    };
     records
         .iter()
         .filter(|r| r.synced().is_some())
-        .map(|r| (score(r, &key.title, &key.artist, key.duration_s), r))
+        .map(|r| (score(r, &key.title, &key.artist, key.series.as_deref(), key.duration_s), r))
         .filter(|(s, _)| *s >= 0.5)
-        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .fold(None, |best: Option<(f32, &Record)>, cur| match best {
+            None => Some(cur),
+            Some((bs, br)) => {
+                let ord = cur
+                    .0
+                    .total_cmp(&bs)
+                    .then_with(|| dist(br).total_cmp(&dist(cur.1)));
+                if ord.is_gt() { Some(cur) } else { Some((bs, br)) }
+            }
+        })
         .map(|(_, r)| r.clone())
 }
 
@@ -605,8 +636,8 @@ pub fn rank_records(records: &mut [Record], query: &str, duration_s: Option<u64>
         None => (query.trim(), ""),
     };
     records.sort_by(|a, b| {
-        score(b, title, artist, duration_s)
-            .total_cmp(&score(a, title, artist, duration_s))
+        score(b, title, artist, None, duration_s)
+            .total_cmp(&score(a, title, artist, None, duration_s))
             .then_with(|| a.track_name.cmp(&b.track_name))
     });
 }
@@ -617,6 +648,8 @@ pub struct TrackKey {
     pub artist: String,
     pub album: String,
     pub duration_s: Option<u64>,
+    /// Seri OST dari judul mentah; untuk `score`, bukan identitas cache.
+    pub series: Option<String>,
 }
 
 impl TrackKey {
@@ -1432,6 +1465,7 @@ mod tests {
             artist: "Artis".into(),
             album: String::new(),
             duration_s: Some(200),
+            series: None,
         }
     }
 
@@ -1666,6 +1700,31 @@ mod tests {
     }
 
     #[test]
+    fn parse_track_full_membawa_seri_ost() {
+        let (t, a, s) = parse_track_full("Digimon OST - Butterfly", "Kouji Wada");
+        assert_eq!(
+            (t.as_str(), a.as_str(), s.as_deref()),
+            ("Butterfly", "Kouji Wada", Some("Digimon"))
+        );
+        let (t, a, s) = parse_track_full("Butterfly - Digimon OST", "FLOW Official YouTube Channel");
+        assert_eq!(
+            (t.as_str(), a.as_str(), s.as_deref()),
+            ("Butterfly", "FLOW", Some("Digimon"))
+        );
+        let (t, a, s) = parse_track_full("Butterfly (Digimon OST)", "Animania Soundtrack");
+        assert_eq!(
+            (t.as_str(), a.as_str(), s.as_deref()),
+            ("Butterfly", "", Some("Digimon"))
+        );
+        // Tanpa penanda OST: perilaku parse_track lama.
+        let (t, a, s) = parse_track_full("Tulus - Hati-Hati di Jalan (Official Video)", "");
+        assert_eq!(
+            (t.as_str(), a.as_str(), s.as_deref()),
+            ("Hati-Hati di Jalan", "Tulus", None)
+        );
+    }
+
+    #[test]
     fn parse_track_abaikan_channel_generik_dan_pakai_channel_resmi() {
         assert_eq!(
             parse_track("vampire", "Animania Soundtrack"),
@@ -1758,6 +1817,7 @@ mod tests {
             artist: artist.into(),
             album: String::new(),
             duration_s,
+            series: None,
         }
     }
 
@@ -1770,6 +1830,14 @@ mod tests {
     #[test]
     fn falls_back_to_nearest_duration() {
         let best = pick_best(&recs(), &key("A", "X", Some(400))).unwrap();
+        assert_eq!(best.duration, 260.0);
+    }
+
+    #[test]
+    fn pick_best_seri_pilih_durasi_terdekat_apa_pun_urutannya() {
+        let mut recs = recs();
+        recs.reverse();
+        let best = pick_best(&recs, &key("A", "X", Some(300))).unwrap();
         assert_eq!(best.duration, 260.0);
     }
 
@@ -1791,8 +1859,8 @@ mod tests {
         .unwrap();
         let k = key("Butterfly", "Kouji Wada", Some(180));
         assert!(
-            score(&a, &k.title, &k.artist, k.duration_s)
-                > score(&b, &k.title, &k.artist, k.duration_s)
+            score(&a, &k.title, &k.artist, k.series.as_deref(), k.duration_s)
+                > score(&b, &k.title, &k.artist, k.series.as_deref(), k.duration_s)
         );
     }
 
@@ -1808,8 +1876,8 @@ mod tests {
         .unwrap();
         let k = key("Digimon OST - Butterfly", "", Some(180));
         assert!(
-            score(&a, &k.title, &k.artist, k.duration_s)
-                > score(&b, &k.title, &k.artist, k.duration_s)
+            score(&a, &k.title, &k.artist, k.series.as_deref(), k.duration_s)
+                > score(&b, &k.title, &k.artist, k.series.as_deref(), k.duration_s)
         );
     }
 
@@ -1834,6 +1902,28 @@ mod tests {
         .unwrap();
         let k = key("Butterfly", "Kouji Wada", Some(180));
         assert!(pick_best(&recs, &k).is_none());
+    }
+
+    #[test]
+    fn kasus_nyata_digimon_lewat_parse_track() {
+        let (title, artist, series) =
+            parse_track_full("Digimon OST - Butterfly", "Animania Soundtrack");
+        assert_eq!((artist.as_str(), series.as_deref()), ("", Some("Digimon")));
+        let recs: Vec<Record> = serde_json::from_str(
+            r#"[
+             {"trackName":"Butterfly","artistName":"Kouji Wada","albumName":"Digimon Adventure","duration":181,"syncedLyrics":"[00:01.00] a"},
+             {"trackName":"Butterfly","artistName":"Someone Else","albumName":"Other","duration":180,"syncedLyrics":"[00:01.00] b"}
+             ]"#,
+        )
+        .unwrap();
+        let key = TrackKey {
+            title,
+            artist,
+            album: String::new(),
+            duration_s: Some(180),
+            series,
+        };
+        assert_eq!(pick_best(&recs, &key).unwrap().artist_name, "Kouji Wada");
     }
 
     #[test]
@@ -1893,6 +1983,7 @@ mod tests {
             artist: "Goliath".into(),
             album: String::new(),
             duration_s: None,
+            series: None,
         };
         let (reached, hit) = race_providers(&key);
         assert!(reached, "tidak ada provider menjawab");
@@ -1982,6 +2073,7 @@ mod tests {
             artist: "B".into(),
             album: String::new(),
             duration_s: Some(200),
+            series: None,
         };
         let mut b = a.clone();
         assert_eq!(cache_path(&a), cache_path(&b));

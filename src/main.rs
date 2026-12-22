@@ -18,7 +18,8 @@ use arc_swap::ArcSwap;
 use config::Config;
 use egui::{Align2, Color32, FontId};
 use lyrics::{
-    clean_artist, fetch_lyrics, parse_track, Lookup, Lyrics, Record, TrackKey, Word,
+    clean_artist, fetch_lyrics, parse_track, parse_track_full, Lookup, Lyrics, Record, TrackKey,
+    Word,
 };
 use media::{Command, SessionInfo, Snapshot};
 use sync::PlayClock;
@@ -1403,12 +1404,13 @@ impl App {
 
     fn on_snapshot(&mut self, ctx: &egui::Context, s: Snapshot) {
         let key = if s.has_track() {
-            let (title, artist) = parse_track(&s.title, &s.artist);
+            let (title, artist, series) = parse_track_full(&s.title, &s.artist);
             Some(TrackKey {
                 title,
                 artist,
                 album: s.album.clone(),
                 duration_s: s.duration.map(|d| d.as_secs()),
+                series,
             })
         } else {
             None
@@ -1684,7 +1686,10 @@ impl App {
         let query = self
             .current
             .as_ref()
-            .map(|k| format!("{} {}", k.title, k.artist).trim().to_string())
+            .map(|k| match k.artist.is_empty() {
+                true => k.title.clone(),
+                false => format!("{} - {}", k.title, k.artist),
+            })
             .unwrap_or_default();
         // Hasil pencarian yang masih berjalan dari pembukaan sebelumnya basi.
         self.search_gen = self.search_gen.wrapping_add(1);
