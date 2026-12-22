@@ -289,12 +289,15 @@ pub fn clean_title(raw: &str) -> (String, Option<String>) {
 /// → `("Butterfly", Some("Digimon"))`. Tanpa penanda → `(title, None)`.
 pub fn parse_ost_title(title: &str) -> (String, Option<String>) {
     let s = squash(title.trim());
-    if let (Some(open), true) = (s.rfind('('), s.ends_with(')')) {
-        if let Some(series) = ost_series(&s[open + 1..s.len() - 1]) {
-            let rest = s[..open].trim();
-            if !rest.is_empty() {
-                return (rest.to_string(), Some(series));
-            }
+    // Grup kurung mana pun yang memuat penanda (boleh diikuti bracket lain).
+    for (open, close) in bracket_groups(&s) {
+        let Some(series) = ost_series(&s[open + 1..close]) else {
+            continue;
+        };
+        let rest = format!("{}{}", &s[..open], &s[close + 1..]);
+        let rest = squash(&strip_noise_brackets(&rest));
+        if !rest.is_empty() {
+            return (rest, Some(series));
         }
     }
     for sep in [" - ", " – ", " — "] {
@@ -312,13 +315,31 @@ pub fn parse_ost_title(title: &str) -> (String, Option<String>) {
                 .filter(|(j, _)| *j != i)
                 .map(|(_, p)| p.trim())
                 .collect();
-            let rest = squash(&rest.join(" "));
+            let rest = squash(&strip_noise_brackets(&rest.join(" ")));
             if !rest.is_empty() {
                 return (rest, Some(series));
             }
         }
     }
     (title.to_string(), None)
+}
+
+/// Rentang (buka, tutup) tiap grup kurung di string.
+fn bracket_groups(s: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' | '[' => stack.push(i),
+            ')' | ']' => {
+                if let Some(open) = stack.pop() {
+                    out.push((open, i));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Nama seri di segmen bila ada penanda OST/Soundtrack/Theme Song (kata utuh).
@@ -370,20 +391,26 @@ pub fn parse_channel_artist(channel: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    let lower = s.to_lowercase();
     let mut vevo = false;
-    for suffix in ["official youtube channel", "vevo", "- topic"] {
-        if lower.ends_with(suffix) {
-            s.truncate(s.len() - suffix.len());
-            vevo = suffix == "vevo";
+    loop {
+        let lower = s.to_lowercase();
+        let Some(suffix) = ["official youtube channel", "vevo", "- topic"]
+            .into_iter()
+            .find(|x| lower.ends_with(*x))
+        else {
+            break;
+        };
+        s.truncate(s.len() - suffix.len());
+        s = s.trim().trim_end_matches('-').trim().to_string();
+        vevo |= suffix == "vevo";
+        if s.is_empty() {
             break;
         }
     }
-    let s = s.trim().trim_end_matches('-').trim();
     if s.is_empty() || s.eq_ignore_ascii_case("topic") {
         return None;
     }
-    let s = if vevo { split_camel(s) } else { s.to_string() };
+    let s = if vevo { split_camel(&s) } else { s };
     let s = squash(&s);
     let last = s.rsplit([' ', '-']).next().unwrap_or("");
     if s.is_empty()
@@ -514,20 +541,33 @@ fn fmt_time(at: Duration) -> String {
     format!("{:02}:{:02}.{:02}", secs / 60, secs % 60, at.subsec_millis() / 10)
 }
 
+/// Kata alfanumerik lowercase ("GO!!!" → ["go"]).
+fn words(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Cocokkan satu field teks dengan query: 1.0 bila sama persis
-/// (case-insensitive), selain itu fraksi kata query yang muncul di field.
+/// (case-insensitive), selain itu fraksi kata query yang muncul sebagai kata
+/// utuh di field (tanda baca diabaikan).
 fn field_match(field: &str, query: &str) -> f32 {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return 0.0;
     }
-    let f = field.trim().to_lowercase();
-    if f == q {
+    if field.trim().to_lowercase() == q {
         return 1.0;
     }
-    let words: Vec<&str> = q.split_whitespace().collect();
-    let hits = words.iter().filter(|w| f.contains(**w)).count();
-    hits as f32 / words.len() as f32
+    let want = words(&q);
+    if want.is_empty() {
+        return 0.0;
+    }
+    let have = words(field);
+    let hits = want.iter().filter(|w| have.contains(w)).count();
+    hits as f32 / want.len() as f32
 }
 
 /// Durasi ≤ 2 dtk = 1.0; ≥ 15 dtk = 0.0; di antaranya interpolasi linear.
@@ -544,24 +584,15 @@ fn duration_match(rec_s: f64, want_s: u64) -> f32 {
 
 /// Fraksi kata seri yang muncul di judul, album, atau artis record.
 fn series_match(rec: &Record, series: &str) -> f32 {
-    let words: Vec<String> = series
-        .to_lowercase()
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
-    if words.is_empty() {
+    let want = words(series);
+    if want.is_empty() {
         return 0.0;
     }
-    let fields = [
-        rec.track_name.to_lowercase(),
-        rec.album_name.to_lowercase(),
-        rec.artist_name.to_lowercase(),
-    ];
-    let hits = words
-        .iter()
-        .filter(|w| fields.iter().any(|f| f.contains(w.as_str())))
-        .count();
-    hits as f32 / words.len() as f32
+    let mut have = words(&rec.track_name);
+    have.extend(words(&rec.album_name));
+    have.extend(words(&rec.artist_name));
+    let hits = want.iter().filter(|w| have.contains(w)).count();
+    hits as f32 / want.len() as f32
 }
 
 /// Skor kecocokan: judul 0.5 / artis 0.25 / durasi 0.25, bonus synced +0.03
@@ -603,8 +634,15 @@ fn score(
     s
 }
 
+/// Kecocokan judul saja; auto-fetch menolak record yang judulnya tidak
+/// berbagi satu kata pun dengan query walau artis + durasi pas.
+fn title_match(rec: &Record, title: &str) -> f32 {
+    field_match(&rec.track_name, &parse_ost_title(title).0)
+}
+
 /// Auto-fetch: skor tertinggi di antara record bersinkron; seri skor → durasi
-/// terdekat (kalau diketahui), lalu yang lebih awal; tolak skor < 0.5.
+/// terdekat (kalau diketahui), lalu yang lebih awal; tolak skor < 0.5 atau
+/// judul tanpa kata cocok.
 pub fn pick_best(records: &[Record], key: &TrackKey) -> Option<Record> {
     let dist = |r: &Record| match key.duration_s {
         Some(d) if r.duration > 0.0 => (r.duration - d as f64).abs(),
@@ -614,7 +652,7 @@ pub fn pick_best(records: &[Record], key: &TrackKey) -> Option<Record> {
         .iter()
         .filter(|r| r.synced().is_some())
         .map(|r| (score(r, &key.title, &key.artist, key.series.as_deref(), key.duration_s), r))
-        .filter(|(s, _)| *s >= 0.5)
+        .filter(|(s, r)| *s >= 0.5 && title_match(r, &key.title) > 0.0)
         .fold(None, |best: Option<(f32, &Record)>, cur| match best {
             None => Some(cur),
             Some((bs, br)) => {
@@ -1753,6 +1791,35 @@ mod tests {
             parse_channel_artist("ArianaGrandeVEVO"),
             Some("Ariana Grande".to_string())
         );
+        assert_eq!(
+            parse_channel_artist("ArtistVEVO - Topic"),
+            Some("Artist".to_string())
+        );
+        assert_eq!(parse_channel_artist("Vevo Official YouTube Channel"), None);
+    }
+
+    #[test]
+    fn parsers_ost_title_penanda_lain_dan_bracket_noise() {
+        assert_eq!(
+            parse_ost_title("Naruto Soundtrack - Wind"),
+            ("Wind".to_string(), Some("Naruto".to_string()))
+        );
+        assert_eq!(
+            parse_ost_title("Wind (Naruto Theme Song)"),
+            ("Wind".to_string(), Some("Naruto".to_string()))
+        );
+        assert_eq!(
+            parse_ost_title("butterfly (digimon ost)"),
+            ("butterfly".to_string(), Some("digimon".to_string()))
+        );
+        assert_eq!(
+            parse_ost_title("Butterfly (Digimon OST) (Live)"),
+            ("Butterfly".to_string(), Some("Digimon".to_string()))
+        );
+        assert_eq!(
+            parse_ost_title("Butterfly (Official Video)"),
+            ("Butterfly (Official Video)".to_string(), None)
+        );
     }
 
     #[test]
@@ -1901,6 +1968,42 @@ mod tests {
         )
         .unwrap();
         let k = key("Butterfly", "Kouji Wada", Some(180));
+        assert!(pick_best(&recs, &k).is_none());
+    }
+
+    #[test]
+    fn kata_pendek_tidak_cocok_di_dalam_kata_lain() {
+        let rec: Record = serde_json::from_str(
+            r#"{"trackName":"Goodbye","artistName":"X","duration":180,"syncedLyrics":"[00:01.00] a"}"#,
+        )
+        .unwrap();
+        let k = key("GO", "X", Some(180));
+        assert!(
+            score(&rec, &k.title, &k.artist, k.series.as_deref(), k.duration_s) < 0.8,
+            "kata 'go' tidak boleh dianggap cocok dengan 'goodbye'"
+        );
+    }
+
+    #[test]
+    fn tanda_baca_tidak_menghalangi_cocok_judul() {
+        let rec: Record = serde_json::from_str(
+            r#"{"trackName":"GO!!!","artistName":"FLOW","duration":215,"syncedLyrics":"[00:01.00] a"}"#,
+        )
+        .unwrap();
+        let k = key("GO!!! Special Anime Movie", "FLOW", Some(215));
+        assert!(
+            score(&rec, &k.title, &k.artist, k.series.as_deref(), k.duration_s) >= 0.6,
+            "tanda baca di judul tidak boleh menggagalkan kecocokan"
+        );
+    }
+
+    #[test]
+    fn ambang_menolak_judul_tanpa_kata_cocok() {
+        let recs: Vec<Record> = serde_json::from_str(
+            r#"[{"trackName":"Sign","artistName":"FLOW","duration":215,"syncedLyrics":"[00:01.00] a"}]"#,
+        )
+        .unwrap();
+        let k = key("GO!!! Special Anime Movie", "FLOW", Some(215));
         assert!(pick_best(&recs, &k).is_none());
     }
 
