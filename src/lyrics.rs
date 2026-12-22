@@ -1439,6 +1439,25 @@ pub fn search_records(query: &str) -> Option<Vec<Record>> {
     serde_json::from_str::<Vec<Record>>(&body).ok()
 }
 
+/// Hasil pencarian manual LRCMux (agregator Deezer/KuGou/YT Music).
+/// Endpoint compat LRCLIB tapi butuh judul + artis terpisah, bukan teks bebas.
+pub fn search_lrcmux(title: &str, artist: &str) -> Option<Vec<Record>> {
+    if title.is_empty() || artist.is_empty() {
+        return None;
+    }
+    let agent = agent();
+    let url = format!(
+        "https://api.lrcmux.dev/compat/lrclib/api/search?track_name={}&artist_name={}",
+        enc(title),
+        enc(artist)
+    );
+    let (status, body) = request(&agent, &url)?;
+    if status != 200 {
+        return None;
+    }
+    serde_json::from_str::<Vec<Record>>(&body).ok()
+}
+
 /// Hasil pencarian AMLL (kata-per-kata). Bentuk item berbeda dari LRCLIB,
 /// jadi dipetakan ke `Record` dengan `amll_id` terisi.
 pub fn search_amll(query: &str) -> Option<Vec<Record>> {

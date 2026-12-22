@@ -1810,12 +1810,30 @@ impl App {
                 ("NetEase", lyrics::search_netease),
                 ("QQ Music", lyrics::search_qq),
             ];
-            // Langkah = sumber × variasi kueri, dicari berurutan supaya bisa
-            // melapor progres dan berhenti di antara langkah.
-            let total = sources.len() * queries.len().max(1);
+            // Langkah = sumber × variasi kueri (+1 LRCMux), dicari berurutan
+            // supaya bisa melapor progres dan berhenti di antara langkah.
+            let total = sources.len() * queries.len().max(1) + 1;
             let mut step = 0;
             let mut got_any = false;
             let mut hits = Vec::new();
+            // LRCMux butuh judul + artis terpisah, bukan teks bebas.
+            if !q_title.is_empty() && !q_artist.is_empty() && !cancel.load(Ordering::Relaxed) {
+                step += 1;
+                let _ = tx.send(SearchMsg::Progress {
+                    seq,
+                    step,
+                    total,
+                    label: format!("LRCMux · {q_title} {q_artist}"),
+                });
+                if let Some(recs) = lyrics::search_lrcmux(&q_title, &q_artist) {
+                    got_any = true;
+                    hits.extend(recs.into_iter().map(|rec| SearchHit {
+                        score: lyrics::score(&rec, &q_title, &q_artist, None, duration),
+                        source: "LRCMux".to_string(),
+                        rec,
+                    }));
+                }
+            }
             for (label, search) in sources.iter().copied() {
                 for q in &queries {
                     if cancel.load(Ordering::Relaxed) {
@@ -2845,7 +2863,7 @@ impl App {
                 } else if self.search_win.failed {
                     "Gagal menghubungi sumber lirik".to_string()
                 } else {
-                    format!("{count} hasil · LRCLIB + AMLL + NetEase + QQ Music")
+                    format!("{count} hasil · LRCLIB + AMLL + NetEase + QQ Music + LRCMux")
                 };
                 ui.painter().text(
                     egui::pos2(crow.right() - 16.0, crow.center().y),
