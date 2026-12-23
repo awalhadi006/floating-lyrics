@@ -849,15 +849,37 @@ struct SearchHit {
     score: f32,
 }
 
-/// Pesan dari thread pencarian: progres per sumber/variasi lalu hasil akhir.
+/// Status pratinjau lirik untuk hasil remote (NetEase/QQ/AMLL) yang liriknya
+/// belum ikut di data pencarian.
+#[derive(Clone)]
+enum PreviewState {
+    Loading,
+    Ready {
+        lrc: String,
+        lines: Vec<(String, String)>,
+    },
+    Unavailable,
+}
+
+/// Hasil remote yang liriknya perlu diambil terpisah untuk pratinjau/pemakaian.
+fn remote_needs_preview(rec: &Record) -> bool {
+    rec.synced().is_none()
+        && (rec.amll_id.is_some() || rec.qq_mid.is_some() || rec.netease_id.is_some())
+}
+
+/// Pesan dari thread pencarian: progres per sumber/variasi, hasil akhir, dan
+/// pratinjau lirik hasil remote.
 enum SearchMsg {
     Progress { seq: u64, step: usize, total: usize, label: String },
     Done { seq: u64, hits: Option<Vec<SearchHit>> },
+    Preview { seq: u64, index: usize, lrc: Option<String> },
 }
 
 /// Terapkan pesan dari thread pencarian ke state jendela. Pesan dengan `seq`
 /// yang sudah basi dibuang: hasil lama tidak boleh menimpa lagu aktif.
-fn apply_search_msg(w: &mut SearchWin, cur_gen: u64, msg: SearchMsg) {
+/// Mengembalikan indeks hasil remote yang siap langsung dipakai (bila user
+/// menekan "Pakai" saat pratinjaunya masih dimuat).
+fn apply_search_msg(w: &mut SearchWin, cur_gen: u64, msg: SearchMsg) -> Option<usize> {
     match msg {
         SearchMsg::Progress { seq, step, total, label } if seq == cur_gen => {
             // Waktu mulai dipertahankan dari langkah pertama supaya hitungan
@@ -868,6 +890,8 @@ fn apply_search_msg(w: &mut SearchWin, cur_gen: u64, msg: SearchMsg) {
         SearchMsg::Done { seq, hits } if seq == cur_gen => {
             w.busy = false;
             w.progress = None;
+            w.previews.clear();
+            w.pending_apply = None;
             match hits {
                 Some(list) => {
                     w.failed = false;
@@ -881,8 +905,43 @@ fn apply_search_msg(w: &mut SearchWin, cur_gen: u64, msg: SearchMsg) {
                 }
             }
         }
+        SearchMsg::Preview { seq, index, lrc } if seq == cur_gen => {
+            if !w
+                .results
+                .get(index)
+                .is_some_and(|h| remote_needs_preview(&h.rec))
+            {
+                return None;
+            }
+            let state = match lrc {
+                Some(lrc) => {
+                    let lines = lyrics::preview_lines(&lrc);
+                    if lines.is_empty() {
+                        PreviewState::Unavailable
+                    } else {
+                        PreviewState::Ready { lrc, lines }
+                    }
+                }
+                None => PreviewState::Unavailable,
+            };
+            let ready = matches!(state, PreviewState::Ready { .. });
+            w.previews.insert(index, state);
+            if w.pending_apply == Some(index) {
+                w.pending_apply = None;
+                return ready.then_some(index);
+            }
+        }
         _ => {} // seq basi -> buang
     }
+    None
+}
+
+/// Hasil bisa dipakai: punya lirik lokal, atau remote yang pratinjaunya ada.
+fn hit_can_apply(w: &SearchWin, index: Option<usize>) -> bool {
+    let Some(i) = index else { return false };
+    let Some(h) = w.results.get(i) else { return false };
+    (h.rec.usable() || h.rec.plain().is_some())
+        && !matches!(w.previews.get(&i), Some(PreviewState::Unavailable))
 }
 
 /// Urutkan skor menurun lalu buang duplikat judul+artis (case-insensitive).
@@ -928,7 +987,7 @@ fn search_row(ui: &mut egui::Ui, hit: &SearchHit, selected: bool) -> egui::Respo
     } else if synced {
         "Tersinkron"
     } else if remote {
-        "Ambil lirik"
+        "Lirik online"
     } else {
         "Teks biasa"
     };
@@ -1243,6 +1302,10 @@ struct SearchWin {
     progress: Option<(String, usize, usize, Instant)>,
     /// Posisi awal hanya dikirim sekali; setelah itu user bebas menggeser.
     placed: bool,
+    /// Pratinjau lirik hasil remote per indeks `results`.
+    previews: std::collections::HashMap<usize, PreviewState>,
+    /// Indeks hasil remote yang menunggu pratinjau selesai lalu langsung dipakai.
+    pending_apply: Option<usize>,
 }
 
 impl Default for SearchWin {
@@ -1258,6 +1321,8 @@ impl Default for SearchWin {
             focus: false,
             progress: None,
             placed: false,
+            previews: std::collections::HashMap::new(),
+            pending_apply: None,
         }
     }
 }
@@ -1777,6 +1842,8 @@ impl App {
         w.busy = false;
         w.failed = false;
         w.progress = None;
+        w.previews.clear();
+        w.pending_apply = None;
         let has_query = !w.query.is_empty();
         // Jendela tidak kosong saat dibuka: langsung cari lagu yang diputar.
         if has_query {
@@ -1792,6 +1859,8 @@ impl App {
         self.search_win.busy = true;
         self.search_win.failed = false;
         self.search_win.progress = None;
+        self.search_win.previews.clear();
+        self.search_win.pending_apply = None;
         self.search_gen = self.search_gen.wrapping_add(1);
         let seq = self.search_gen;
         let tx = self.search_tx.clone();
@@ -1866,71 +1935,90 @@ impl App {
         });
     }
 
-    /// Pakai hasil pilihan: simpan ke cache lagu ini lalu tampilkan.
-    fn apply_search_pick(&mut self, ctx: &egui::Context) {
-        enum RemoteLyric {
-            Amll(String),
-            Qq(String),
-            Netease(u64),
+    /// Ambil pratinjau lirik untuk hasil remote (NetEase/QQ/AMLL) di latar.
+    fn request_preview(&mut self, index: usize) {
+        let Some(hit) = self.search_win.results.get(index).cloned() else {
+            return;
+        };
+        if !remote_needs_preview(&hit.rec) || self.search_win.previews.contains_key(&index) {
+            return;
         }
-        let Some(hit) = self
-            .search_win
-            .selected
-            .and_then(|i| self.search_win.results.get(i))
-            .cloned()
-        else {
+        self.search_win.previews.insert(index, PreviewState::Loading);
+        let seq = self.search_gen;
+        let tx = self.search_tx.clone();
+        std::thread::spawn(move || {
+            let lrc = lyrics::fetch_remote_lrc(&hit.rec);
+            let _ = tx.send(SearchMsg::Preview { seq, index, lrc });
+        });
+    }
+
+    /// Simpan lirik remote yang sudah diambil sebagai lirik manual lalu tampilkan.
+    fn apply_remote_lrc(&mut self, lrc: &str, source: &str) {
+        let Some(mut parsed) = lyrics::parse_checked(lrc) else {
+            return;
+        };
+        if let Some(key) = &self.current {
+            lyrics::save_manual(key, lrc, source);
+        }
+        parsed.source = source.to_string();
+        self.manual = true;
+        self.lyrics.store(Arc::new(Lookup::Found(parsed)));
+        self.search_win.open = false;
+        self.search_win.pending_apply = None;
+    }
+
+    /// Pakai hasil pilihan: simpan ke cache lagu ini lalu tampilkan.
+    fn apply_search_pick(&mut self, _ctx: &egui::Context) {
+        let Some(index) = self.search_win.selected else {
+            return;
+        };
+        let Some(hit) = self.search_win.results.get(index).cloned() else {
             return;
         };
         let source = hit.source;
         let rec = hit.rec;
-        let remote = if let Some(id) = rec.amll_id.clone() {
-            Some(RemoteLyric::Amll(id))
-        } else if let Some(mid) = rec.qq_mid.clone() {
-            Some(RemoteLyric::Qq(mid))
-        } else {
-            rec.netease_id.map(RemoteLyric::Netease)
-        };
+        // Hasil remote belum punya lirik di data pencarian: pakai pratinjau yang
+        // sudah diambil, atau tunggu di latar tanpa menutup jendela.
+        if remote_needs_preview(&rec) {
+            match self.search_win.previews.get(&index) {
+                Some(PreviewState::Ready { lrc, .. }) => {
+                    let lrc = lrc.clone();
+                    self.apply_remote_lrc(&lrc, &source);
+                }
+                Some(PreviewState::Unavailable) => {
+                    self.search_win.pending_apply = None;
+                    self.toast = Some((
+                        format!("Lirik {source} tidak tersedia untuk lagu ini"),
+                        Instant::now(),
+                        3.0,
+                    ));
+                }
+                _ => {
+                    self.search_win.pending_apply = Some(index);
+                    self.request_preview(index);
+                }
+            }
+            return;
+        }
         // Hasil teks biasa tidak bisa ditampilkan langsung; buka jendela
         // sinkronisasi supaya user bisa menstempel baris sambil lagu berjalan.
-        if rec.synced().is_none() && remote.is_none() {
+        if rec.synced().is_none() {
             if let Some(plain) = rec.plain() {
                 self.open_sync(plain);
             }
             return;
         }
-        let lrc = rec.synced().map(str::to_string);
-        self.manual = true;
-        self.search_win.open = false;
-        if let Some(remote) = remote {
-            self.lyrics.store(Arc::new(Lookup::Loading));
-            let seq = self.lookup_gen.fetch_add(1, Ordering::Relaxed);
-            let slot = self.lyrics.clone();
-            let ctx = ctx.clone();
-            let lookup_gen = self.lookup_gen.clone();
-            let key = self.current.clone();
-            std::thread::spawn(move || {
-                let got = match remote {
-                    RemoteLyric::Amll(id) => lyrics::fetch_amll_id(&id, key.as_ref()),
-                    RemoteLyric::Qq(mid) => lyrics::fetch_qq_id(&mid, key.as_ref()),
-                    RemoteLyric::Netease(id) => lyrics::fetch_netease_id(id, key.as_ref()),
-                };
-                if lookup_gen.load(Ordering::Relaxed) == seq + 1 {
-                    slot.store(Arc::new(got));
-                    ctx.request_repaint();
-                }
-            });
-            return;
-        }
-        let Some(lrc) = lrc else {
+        let Some(lrc) = rec.synced().map(str::to_string) else {
             return;
         };
+        self.manual = true;
+        self.search_win.open = false;
         if let Some(key) = &self.current {
             lyrics::save_manual(key, &lrc, &source);
         }
         let mut parsed = lyrics::parse_lrc(&lrc);
         parsed.source = source;
-        self.lyrics
-            .store(Arc::new(Lookup::Found(parsed)));
+        self.lyrics.store(Arc::new(Lookup::Found(parsed)));
     }
 
     /// Buka jendela sinkron untuk lirik teks biasa.
@@ -2681,6 +2769,7 @@ impl App {
         let mut close = false;
         let mut do_search = false;
         let mut apply = false;
+        let mut want_preview = None;
 
         let mut builder = egui::ViewportBuilder::default()
             .with_title("Cari Lagu")
@@ -2906,6 +2995,7 @@ impl App {
                 if let Some(sel) = self.search_win.selected {
                     if !visible.contains(&sel) {
                         self.search_win.selected = visible.first().copied();
+                        self.search_win.pending_apply = None;
                     }
                 }
 
@@ -2925,14 +3015,11 @@ impl App {
                             (None, _) => 0,
                         };
                         self.search_win.selected = Some(visible[next]);
+                        self.search_win.pending_apply = None;
                         // Daftar ikut menggulir supaya pilihan tetap terlihat.
                         scroll_to = Some(visible[next]);
                     }
-                    let can_apply = self
-                        .search_win
-                        .selected
-                        .and_then(|i| self.search_win.results.get(i))
-                        .is_some_and(|h| h.rec.usable() || h.rec.plain().is_some());
+                    let can_apply = hit_can_apply(&self.search_win, self.search_win.selected);
                     if !do_search && can_apply && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         apply = true;
                     }
@@ -2973,8 +3060,19 @@ impl App {
                     });
                 });
                 if let Some(i) = picked {
-
+                    if self.search_win.selected != Some(i) {
+                        self.search_win.pending_apply = None;
+                    }
                     self.search_win.selected = Some(i);
+                }
+                if let Some(i) = self.search_win.selected {
+                    if let Some(hit) = self.search_win.results.get(i) {
+                        if remote_needs_preview(&hit.rec)
+                            && !self.search_win.previews.contains_key(&i)
+                        {
+                            want_preview = Some(i);
+                        }
+                    }
                 }
 
                 // pratinjau lirik
@@ -2985,45 +3083,64 @@ impl App {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(prev), |ui| {
                     ui.label(egui::RichText::new("Pratinjau lirik").size(12.0).color(DIM));
                     ui.add_space(8.0);
-                    let lines = self
-                        .search_win
-                        .selected
-                        .and_then(|i| self.search_win.results.get(i))
-                        .map(|r| r.rec.preview())
-                        .unwrap_or_default();
+                    let selected = self.search_win.selected;
+                    let hit = selected.and_then(|i| self.search_win.results.get(i));
+                    let mut notice = None;
+                    let lines: Vec<(String, String)> = match hit {
+                        None => Vec::new(),
+                        Some(h) if remote_needs_preview(&h.rec) => {
+                            match selected.and_then(|i| self.search_win.previews.get(&i)) {
+                                Some(PreviewState::Ready { lines, .. }) => lines.clone(),
+                                Some(PreviewState::Unavailable) => {
+                                    notice = Some(format!(
+                                        "Lirik {} kosong atau tidak tersedia untuk lagu ini. Coba hasil lain.",
+                                        h.source
+                                    ));
+                                    Vec::new()
+                                }
+                                _ => {
+                                    notice = Some(format!("Mengambil lirik {}…", h.source));
+                                    Vec::new()
+                                }
+                            }
+                        }
+                        Some(h) => h.rec.preview(),
+                    };
 
                     egui::ScrollArea::vertical()
                         .id_salt("sw-preview")
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(0.0, 7.0);
-                            if lines.is_empty() {
+                            if let Some(msg) = notice {
+                                ui.label(egui::RichText::new(msg).size(13.0).color(DIM));
+                            } else if lines.is_empty() {
                                 ui.label(
                                     egui::RichText::new("Pilih hasil untuk melihat liriknya.")
                                         .size(13.0)
                                         .color(DIM),
                                 );
-                                return;
-                            }
-                            for (t, text) in lines {
-                                ui.horizontal(|ui| {
-                                    let (tr, _) = ui.allocate_exact_size(
-                                        egui::vec2(64.0, 18.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().text(
-                                        tr.left_center(),
-                                        Align2::LEFT_CENTER,
-                                        t,
-                                        FontId::proportional(13.0),
-                                        DIM,
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(text).size(13.0).color(FG),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
+                            } else {
+                                for (t, text) in lines {
+                                    ui.horizontal(|ui| {
+                                        let (tr, _) = ui.allocate_exact_size(
+                                            egui::vec2(64.0, 18.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().text(
+                                            tr.left_center(),
+                                            Align2::LEFT_CENTER,
+                                            t,
+                                            FontId::proportional(13.0),
+                                            DIM,
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(text).size(13.0).color(FG),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                }
                             }
                         });
                 });
@@ -3051,7 +3168,7 @@ impl App {
                         && r.netease_id.is_none()
                         && r.plain().is_some()
                 });
-                let can_apply = sel.is_some_and(|h| h.rec.usable() || h.rec.plain().is_some());
+                let can_apply = hit_can_apply(&self.search_win, self.search_win.selected);
                 let batal = egui::Rect::from_min_size(
                     egui::pos2(foot.right() - 16.0 - 150.0 - 8.0 - 88.0, foot.center().y - 20.0),
                     egui::vec2(88.0, 40.0),
@@ -3071,7 +3188,11 @@ impl App {
                 if pill(ui, "sw-batal", batal, "Batal", MENU_HOVER, FG, true) {
                     close = true;
                 }
-                let apply_label = if plain_only {
+                let pending = self.search_win.pending_apply.is_some()
+                    && self.search_win.pending_apply == self.search_win.selected;
+                let apply_label = if pending {
+                    "Mengambil lirik…"
+                } else if plain_only {
                     "Sinkronkan"
                 } else {
                     "Pakai lirik ini"
@@ -3089,6 +3210,9 @@ impl App {
             },
         );
 
+        if let Some(i) = want_preview {
+            self.request_preview(i);
+        }
         if do_search {
             self.start_search();
         }
@@ -3098,6 +3222,7 @@ impl App {
         if close {
             self.search_win.open = false;
             self.search_win.placed = false;
+            self.search_win.pending_apply = None;
         }
     }
 
@@ -5080,7 +5205,16 @@ impl eframe::App for App {
             self.on_snapshot(&ctx, s);
         }
         while let Ok(msg) = self.search_rx.try_recv() {
-            apply_search_msg(&mut self.search_win, self.search_gen, msg);
+            let ready = apply_search_msg(&mut self.search_win, self.search_gen, msg);
+            if let Some(idx) = ready {
+                if let Some(PreviewState::Ready { lrc, .. }) =
+                    self.search_win.previews.get(&idx).cloned()
+                {
+                    if let Some(hit) = self.search_win.results.get(idx).cloned() {
+                        self.apply_remote_lrc(&lrc, &hit.source);
+                    }
+                }
+            }
         }
         while let Ok(ev) = self.update_rx.try_recv() {
             match ev {
@@ -5408,11 +5542,11 @@ mod tests {
         });
         w.selected = Some(0);
         // Done dengan seq basi: state jendela tidak berubah.
-        apply_search_msg(&mut w, 2, SearchMsg::Done { seq: 1, hits: None });
+        let _ = apply_search_msg(&mut w, 2, SearchMsg::Done { seq: 1, hits: None });
         assert!(w.busy);
         assert_eq!(w.results.len(), 1);
         // Done dengan seq aktif dan hasil kosong: gagal + bersih.
-        apply_search_msg(&mut w, 2, SearchMsg::Done { seq: 2, hits: None });
+        let _ = apply_search_msg(&mut w, 2, SearchMsg::Done { seq: 2, hits: None });
         assert!(!w.busy);
         assert!(w.failed);
         assert!(w.results.is_empty());
@@ -5425,18 +5559,77 @@ mod tests {
         w.busy = true;
         w.progress = Some(("LRCLIB · q".into(), 1, 8, Instant::now()));
         // Thread batal mengirim Done tanpa hasil; busy berhenti, progres hilang.
-        apply_search_msg(&mut w, 7, SearchMsg::Done { seq: 7, hits: None });
+        let _ = apply_search_msg(&mut w, 7, SearchMsg::Done { seq: 7, hits: None });
         assert!(!w.busy);
         assert!(w.progress.is_none());
         // Progres dengan seq basi tidak menyentuh progres milik pencarian baru.
         w.progress = Some(("baru".into(), 1, 4, Instant::now()));
-        apply_search_msg(&mut w, 8, SearchMsg::Progress {
+        let _ = apply_search_msg(&mut w, 8, SearchMsg::Progress {
             seq: 7,
             step: 2,
             total: 4,
             label: "basi".into(),
         });
         assert_eq!(w.progress.as_ref().unwrap().0, "baru");
+    }
+
+    #[test]
+    fn remote_preview_gates_apply_and_ignores_stale() {
+        let mut w = SearchWin::default();
+        w.results.push(SearchHit {
+            rec: Record {
+                netease_id: Some(42),
+                ..Record::default()
+            },
+            source: "NetEase".into(),
+            score: 1.0,
+        });
+        w.selected = Some(0);
+        w.previews.insert(0, PreviewState::Loading);
+        w.pending_apply = Some(0);
+
+        // Pratinjau dengan seq basi dibuang.
+        assert_eq!(
+            apply_search_msg(&mut w, 5, SearchMsg::Preview {
+                seq: 4,
+                index: 0,
+                lrc: Some("[00:01.00] basi".into()),
+            }),
+            None
+        );
+        assert!(matches!(w.previews.get(&0), Some(PreviewState::Loading)));
+        assert_eq!(w.pending_apply, Some(0));
+
+        // Lirik kosong: ditandai tidak tersedia, tombol pakai dinonaktifkan.
+        assert_eq!(
+            apply_search_msg(&mut w, 5, SearchMsg::Preview {
+                seq: 5,
+                index: 0,
+                lrc: None,
+            }),
+            None
+        );
+        assert!(matches!(w.previews.get(&0), Some(PreviewState::Unavailable)));
+        assert!(!hit_can_apply(&w, Some(0)));
+        assert!(w.pending_apply.is_none());
+
+        // Pratinjau siap saat user sudah menekan Pakai: dikembalikan untuk dipakai.
+        w.previews.insert(0, PreviewState::Loading);
+        w.pending_apply = Some(0);
+        assert_eq!(
+            apply_search_msg(&mut w, 5, SearchMsg::Preview {
+                seq: 5,
+                index: 0,
+                lrc: Some("[00:01.00] halo".into()),
+            }),
+            Some(0)
+        );
+        assert!(matches!(
+            w.previews.get(&0),
+            Some(PreviewState::Ready { lines, .. }) if lines.len() == 1
+        ));
+        assert!(hit_can_apply(&w, Some(0)));
+        assert!(w.pending_apply.is_none());
     }
 
     #[test]

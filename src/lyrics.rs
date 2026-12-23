@@ -577,11 +577,7 @@ impl Record {
             return vec![(String::new(), "Lirik NetEase diambil saat dipilih".into())];
         }
         if let Some(lrc) = self.synced() {
-            return parse_lrc(lrc)
-                .lines
-                .into_iter()
-                .map(|l| (fmt_time(l.at), l.text))
-                .collect();
+            return preview_lines(lrc);
         }
         self.plain()
             .map(|s| {
@@ -598,6 +594,18 @@ impl Record {
 fn fmt_time(at: Duration) -> String {
     let secs = at.as_secs();
     format!("{:02}:{:02}.{:02}", secs / 60, secs % 60, at.subsec_millis() / 10)
+}
+
+/// Baris pratinjau (waktu, teks) dari LRC/TTML; kosong bila tidak valid.
+pub fn preview_lines(lrc: &str) -> Vec<(String, String)> {
+    parse_checked(lrc)
+        .map(|l| {
+            l.lines
+                .into_iter()
+                .map(|l| (fmt_time(l.at), l.text))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Kata alfanumerik lowercase ("GO!!!" → ["go"]).
@@ -1696,85 +1704,51 @@ fn qq_get(agent: &ureq::Agent, key: &TrackKey) -> (bool, Option<String>) {
     (true, parse_qq_lyric(&body))
 }
 
-/// Ambil lirik NetEase berdasarkan id hasil pencarian. Bila `save_for` ada,
-/// simpan juga sebagai lirik manual supaya pilihan user bertahan.
-pub fn fetch_netease_id(id: u64, save_for: Option<&TrackKey>) -> Lookup {
+/// Ambil LRC NetEase berdasarkan id (untuk pratinjau/pilihan manual).
+pub fn fetch_netease_lrc(id: u64) -> Option<String> {
     let agent = agent();
     let url = format!("https://music.163.com/api/song/lyric?id={id}&lv=1&kv=1&tv=-1");
-    let Some((status, body)) = request(&agent, &url) else {
-        return Lookup::Failed;
-    };
+    let (status, body) = request(&agent, &url)?;
     if status != 200 {
-        return Lookup::Missing;
+        return None;
     }
-    let Some(lrc) = netease_lrc(&body) else {
-        return Lookup::Missing;
-    };
-    match parse_checked(&lrc) {
-        Some(mut l) => {
-            if let Some(key) = save_for {
-                save_manual(key, &lrc, "NetEase");
-            }
-            l.source = "NetEase".into();
-            Lookup::Found(l)
-        }
-        None => Lookup::Missing,
-    }
+    netease_lrc(&body)
 }
 
-/// Ambil lirik QQ Music berdasarkan songmid. Bila `save_for` ada, simpan juga
-/// sebagai lirik manual supaya pilihan user bertahan.
-pub fn fetch_qq_id(mid: &str, save_for: Option<&TrackKey>) -> Lookup {
+/// Ambil LRC QQ Music berdasarkan songmid (untuk pratinjau/pilihan manual).
+pub fn fetch_qq_lrc(mid: &str) -> Option<String> {
     let agent = agent();
-    let Some((status, body)) =
-        request_with_referer(&agent, &qq_lyric_url(mid), "https://y.qq.com/")
-    else {
-        return Lookup::Failed;
-    };
+    let (status, body) =
+        request_with_referer(&agent, &qq_lyric_url(mid), "https://y.qq.com/")?;
     if status != 200 {
-        return Lookup::Missing;
+        return None;
     }
-    let Some(lrc) = parse_qq_lyric(&body) else {
-        return Lookup::Missing;
-    };
-    match parse_checked(&lrc) {
-        Some(mut l) => {
-            if let Some(key) = save_for {
-                save_manual(key, &lrc, "QQ Music");
-            }
-            l.source = "QQ Music".into();
-            Lookup::Found(l)
-        }
-        None => Lookup::Missing,
-    }
+    parse_qq_lyric(&body)
 }
 
-/// Ambil TTML AMLL berdasarkan id hasil pencarian. Bila `save_for` ada,
-/// simpan juga sebagai lirik manual supaya pilihan user bertahan.
-pub fn fetch_amll_id(id: &str, save_for: Option<&TrackKey>) -> Lookup {
+/// Ambil TTML/LRC AMLL berdasarkan id (untuk pratinjau/pilihan manual).
+pub fn fetch_amll_lrc(id: &str) -> Option<String> {
     let agent = agent();
     let url = format!("https://api.amll.dev/v1/lyrics/get?id={id}");
-    let Some((status, body)) = request(&agent, &url) else {
-        return Lookup::Failed;
-    };
+    let (status, body) = request(&agent, &url)?;
     if status != 200 {
-        return Lookup::Missing;
+        return None;
     }
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) else {
-        return Lookup::Missing;
-    };
-    match json_find_string(&json, &["lyrics", "ttml", "syncedLyrics"]) {
-        Some(lrc) => match parse_checked(&lrc) {
-            Some(mut l) => {
-                if let Some(key) = save_for {
-                    save_manual(key, &lrc, "AMLL");
-                }
-                l.source = "AMLL".into();
-                Lookup::Found(l)
-            }
-            None => Lookup::Missing,
-        },
-        None => Lookup::Missing,
+    let json = serde_json::from_str::<serde_json::Value>(&body).ok()?;
+    json_find_string(&json, &["lyrics", "ttml", "syncedLyrics"])
+}
+
+/// Ambil teks lirik untuk record sumber remote (NetEase/QQ/AMLL) tanpa
+/// menyimpan; dipakai untuk mengisi pratinjau di jendela Cari Lagu.
+pub fn fetch_remote_lrc(rec: &Record) -> Option<String> {
+    if let Some(id) = &rec.amll_id {
+        fetch_amll_lrc(id)
+    } else if let Some(mid) = &rec.qq_mid {
+        fetch_qq_lrc(mid)
+    } else if let Some(id) = rec.netease_id {
+        fetch_netease_lrc(id)
+    } else {
+        None
     }
 }
 
@@ -2590,6 +2564,16 @@ mod tests {
     fn parse_checked_rejects_plain_text_and_accepts_bom() {
         assert!(parse_checked("lirik tanpa waktu\n").is_none());
         assert_eq!(parse_checked("\u{feff}[00:01.00] halo").unwrap().lines.len(), 1);
+    }
+
+    #[test]
+    fn preview_lines_parses_lrc_and_rejects_empty() {
+        assert_eq!(
+            preview_lines("[00:01.00] halo"),
+            vec![("00:01.00".into(), "halo".into())]
+        );
+        assert!(preview_lines("").is_empty());
+        assert!(preview_lines("tanpa timestamp").is_empty());
     }
 
     #[test]
