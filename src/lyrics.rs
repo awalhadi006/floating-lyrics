@@ -472,6 +472,29 @@ pub fn parse_query(query: &str) -> Vec<String> {
     out
 }
 
+/// Variasi kueri dari kolom judul dan artis yang terpisah.
+/// Keduanya terisi -> ["Judul Artis", "Judul", "Artis"]; satu terisi -> [isi].
+pub fn parse_fields(title: &str, artist: &str) -> Vec<String> {
+    let (title, artist) = (title.trim(), artist.trim());
+    let mut raw = Vec::new();
+    if !title.is_empty() && !artist.is_empty() {
+        raw.push(format!("{title} {artist}"));
+        raw.push(title.to_string());
+        raw.push(artist.to_string());
+    } else if !title.is_empty() {
+        raw.push(title.to_string());
+    } else if !artist.is_empty() {
+        raw.push(artist.to_string());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for s in raw {
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
+            out.push(s);
+        }
+    }
+    out
+}
+
 /// Seperti `parse_track`, plus seri OST yang dipisahkan dari judul mentah
 /// supaya `score` tetap bisa memakainya sebagai pengganti artis kosong.
 pub fn parse_track_full(title_raw: &str, artist_raw: &str) -> (String, String, Option<String>) {
@@ -2613,6 +2636,19 @@ mod tests {
         );
         assert_eq!(parse_query("Sama - Sama"), vec!["Sama Sama", "Sama"]);
         assert!(parse_query("   ").is_empty());
+    }
+
+    #[test]
+    fn parse_fields_memecah_judul_dan_artis() {
+        assert_eq!(
+            parse_fields("Judul", "Artis"),
+            vec!["Judul Artis", "Judul", "Artis"]
+        );
+        assert_eq!(parse_fields("Judul", ""), vec!["Judul"]);
+        assert_eq!(parse_fields("", "Artis"), vec!["Artis"]);
+        assert_eq!(parse_fields(" Judul ", " Artis "), vec!["Judul Artis", "Judul", "Artis"]);
+        assert_eq!(parse_fields("Sama", "sama"), vec!["Sama sama", "Sama"]);
+        assert!(parse_fields("  ", "  ").is_empty());
     }
 
     #[test]

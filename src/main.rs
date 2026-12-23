@@ -1093,6 +1093,87 @@ fn chip(ui: &mut egui::Ui, rect: egui::Rect, label: &str, active: bool) -> bool 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+/// Kolom cari dengan label melayang: label tampil sebagai hint di dalam
+/// kotak, lalu mengecil ke pojok kiri atas saat kolom fokus atau terisi.
+fn search_field(
+    ui: &mut egui::Ui,
+    id: &str,
+    rect: egui::Rect,
+    text: &mut String,
+    label: &str,
+    icon: bool,
+    request_focus: bool,
+) -> egui::Response {
+    ui.painter().rect_filled(rect, 10.0, INPUT_BG);
+    let text_x = if icon { 36.0 } else { 14.0 };
+    if icon {
+        paint_icon(
+            ui.painter(),
+            egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 22.0, rect.center().y),
+                egui::vec2(18.0, 18.0),
+            ),
+            Icon::Search,
+            DIM,
+        );
+    }
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + text_x, rect.top() + 4.0),
+        egui::pos2(rect.right() - 10.0, rect.bottom() - 4.0),
+    );
+    let edit = ui.put(
+        text_rect,
+        egui::TextEdit::singleline(text)
+            .id_salt(id)
+            .frame(egui::Frame::NONE)
+            .font(FontId::proportional(14.0))
+            .text_color(FG)
+            .align(Align2::LEFT_CENTER)
+            .margin(egui::Margin::ZERO),
+    );
+    if request_focus {
+        edit.request_focus();
+    }
+    let focused = edit.has_focus();
+    let active = focused || !text.is_empty();
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(ui.scope_id().with(id), active, 0.15);
+    let painter = ui.painter();
+    painter.rect_stroke(
+        rect,
+        10.0,
+        egui::Stroke::new(1.0, if focused { MINT } else { INPUT_LINE }),
+        egui::StrokeKind::Inside,
+    );
+    let size = lerp(14.0, 11.0, t);
+    let anchor = egui::pos2(
+        rect.left() + lerp(text_x, 12.0, t),
+        lerp(rect.center().y, rect.top(), t),
+    );
+    let color = if focused {
+        MINT
+    } else if active {
+        NEXT_FG
+    } else {
+        DIM
+    };
+    let w = text_w(ui, label, size, false);
+    let label_rect = egui::Rect::from_min_max(
+        egui::pos2(anchor.x - 4.0, anchor.y - size * 0.7),
+        egui::pos2(anchor.x + w + 4.0, anchor.y + size * 0.7),
+    );
+    painter.rect_filled(label_rect, 0.0, INPUT_BG);
+    painter.text(
+        anchor,
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(size),
+        color,
+    );
+    edit
+}
+
 fn menu_sep(ui: &mut egui::Ui) {
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 6.0), egui::Sense::hover());
@@ -1302,7 +1383,8 @@ enum MenuSub {
 
 struct SearchWin {
     open: bool,
-    query: String,
+    title: String,
+    artist: String,
     results: Vec<SearchHit>,
     /// Indeks di `results`, bukan indeks baris yang terlihat.
     selected: Option<usize>,
@@ -1324,7 +1406,8 @@ impl Default for SearchWin {
     fn default() -> Self {
         Self {
             open: false,
-            query: String::new(),
+            title: String::new(),
+            artist: String::new(),
             results: Vec::new(),
             selected: None,
             filter: LyricFilter::All,
@@ -1859,20 +1942,18 @@ impl App {
     /// Buka jendela Cari Lagu (tombol cari / Ctrl+F / menu).
     fn open_search(&mut self) {
         // Selalu isi dengan lagu yang sedang diputar, bukan sisa pencarian lama.
-        let query = self
+        let (title, artist) = self
             .current
             .as_ref()
-            .map(|k| match k.artist.is_empty() {
-                true => k.title.clone(),
-                false => format!("{} - {}", k.title, k.artist),
-            })
+            .map(|k| (k.title.clone(), k.artist.clone()))
             .unwrap_or_default();
         // Hasil pencarian yang masih berjalan dari pembukaan sebelumnya basi.
         self.search_gen = self.search_gen.wrapping_add(1);
         let w = &mut self.search_win;
         w.open = true;
         w.focus = true;
-        w.query = query;
+        w.title = title;
+        w.artist = artist;
         w.results.clear();
         w.selected = None;
         w.busy = false;
@@ -1880,7 +1961,7 @@ impl App {
         w.progress = None;
         w.previews.clear();
         w.pending_apply = None;
-        let has_query = !w.query.is_empty();
+        let has_query = !w.title.is_empty() || !w.artist.is_empty();
         // Jendela tidak kosong saat dibuka: langsung cari lagu yang diputar.
         if has_query {
             self.start_search();
@@ -1888,8 +1969,9 @@ impl App {
     }
 
     fn start_search(&mut self) {
-        let query = self.search_win.query.trim().to_string();
-        if query.is_empty() {
+        let title = self.search_win.title.trim().to_string();
+        let artist = self.search_win.artist.trim().to_string();
+        if title.is_empty() && artist.is_empty() {
             return;
         }
         self.search_win.busy = true;
@@ -1903,12 +1985,9 @@ impl App {
         let cancel = self.search_cancel.clone();
         self.search_cancel.store(false, Ordering::Relaxed);
         let duration = self.current.as_ref().and_then(|k| k.duration_s);
+        let queries = lyrics::parse_fields(&title, &artist);
         std::thread::spawn(move || {
-            let queries = lyrics::parse_query(&query);
-            let (q_title, q_artist) = match query.split_once(" - ") {
-                Some((title, artist)) => (title.trim().to_string(), artist.trim().to_string()),
-                None => (query.clone(), String::new()),
-            };
+            let (q_title, q_artist) = (title, artist);
             let sources: [(&str, fn(&str) -> Option<Vec<Record>>); 4] = [
                 ("LRCLIB", lyrics::search_records),
                 ("AMLL", lyrics::search_amll),
@@ -2809,7 +2888,7 @@ impl App {
 
         let mut builder = egui::ViewportBuilder::default()
             .with_title("Cari Lagu")
-            .with_inner_size([880.0, 560.0])
+            .with_inner_size([880.0, 608.0])
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
@@ -2821,7 +2900,7 @@ impl App {
             if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
                 builder = builder.with_position([
                     ((m.x - 880.0) * 0.5).max(0.0),
-                    ((m.y - 560.0) * 0.5).max(0.0),
+                    ((m.y - 608.0) * 0.5).max(0.0),
                 ]);
             }
             self.search_win.placed = true;
@@ -2887,65 +2966,51 @@ impl App {
                     egui::Stroke::new(1.0, PANEL_LINE),
                 );
 
-                // --- baris pencarian 64 ---
-                let srow =
-                    egui::Rect::from_min_size(egui::pos2(rect.left(), head.bottom()), egui::vec2(w, 64.0));
+                // --- baris pencarian 112: dua kolom sama lebar + tombol ---
+                let srow = egui::Rect::from_min_size(
+                    egui::pos2(rect.left(), head.bottom()),
+                    egui::vec2(w, 112.0),
+                );
                 let inner = srow.shrink2(egui::vec2(16.0, 12.0));
                 let btn_w = 84.0;
-                let input = egui::Rect::from_min_max(
-                    inner.min,
-                    egui::pos2(inner.right() - btn_w - 10.0, inner.bottom()),
+                let field_w = inner.width() - btn_w - 10.0;
+                let title_rect = egui::Rect::from_min_size(inner.min, egui::vec2(field_w, 40.0));
+                let artist_rect = egui::Rect::from_min_size(
+                    egui::pos2(inner.left(), title_rect.bottom() + 8.0),
+                    egui::vec2(field_w, 40.0),
                 );
-                ui.painter().rect_filled(input, 10.0, INPUT_BG);
-                ui.painter().rect_stroke(
-                    input,
-                    10.0,
-                    egui::Stroke::new(1.0, INPUT_LINE),
-                    egui::StrokeKind::Inside,
+                let focus_field = self.search_win.focus;
+                self.search_win.focus = false;
+                let edit_title = search_field(
+                    ui,
+                    "sw-lagu",
+                    title_rect,
+                    &mut self.search_win.title,
+                    "Nama lagu",
+                    true,
+                    focus_field,
                 );
-                paint_icon(
-                    ui.painter(),
-                    egui::Rect::from_center_size(
-                        egui::pos2(input.left() + 22.0, input.center().y),
-                        egui::vec2(18.0, 18.0),
-                    ),
-                    Icon::Search,
-                    DIM,
+                let edit_artist = search_field(
+                    ui,
+                    "sw-artis",
+                    artist_rect,
+                    &mut self.search_win.artist,
+                    "Nama artis",
+                    false,
+                    false,
                 );
-                let text_rect = egui::Rect::from_min_max(
-                    egui::pos2(input.left() + 36.0, input.top() + 4.0),
-                    egui::pos2(input.right() - 10.0, input.bottom() - 4.0),
-                );
-                let edit = ui.put(
-                    text_rect,
-                    egui::TextEdit::singleline(&mut self.search_win.query)
-                        .frame(egui::Frame::NONE)
-                        .font(FontId::proportional(14.0))
-                        .text_color(FG)
-                        .hint_text(
-                            egui::RichText::new("Judul atau artis")
-                                .size(14.0)
-                                .color(DIM),
-                        )
-                        .align(Align2::LEFT_CENTER)
-                        .margin(egui::Margin::ZERO),
-                );
-                if self.search_win.focus {
-                    self.search_win.focus = false;
-                    edit.request_focus();
-                }
                 // Saat kotak teks tidak fokus, panah/Enter mengendalikan daftar.
-                let typing = edit.has_focus();
+                let typing = edit_title.has_focus() || edit_artist.has_focus();
                 // Enter menyerahkan fokus TextEdit, jadi `has_focus()` sudah
                 // false di frame yang sama. Pakai `lost_focus()`.
-                if (edit.has_focus() || edit.lost_focus())
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                {
+                let enter = (edit_title.has_focus() || edit_title.lost_focus())
+                    || (edit_artist.has_focus() || edit_artist.lost_focus());
+                if enter && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     do_search = true;
                 }
-                let btn_rect = egui::Rect::from_min_max(
-                    egui::pos2(input.right() + 10.0, inner.top()),
-                    inner.max,
+                let btn_rect = egui::Rect::from_min_size(
+                    egui::pos2(title_rect.right() + 10.0, title_rect.top()),
+                    egui::vec2(btn_w, 40.0),
                 );
                 if self.search_win.busy {
                     // Saat mencari, tombol Cari menjadi Stop: batalkan pencarian.
