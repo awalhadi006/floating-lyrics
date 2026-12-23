@@ -1270,6 +1270,16 @@ enum LyricFilter {
     Plain,
 }
 
+/// Filter mengikuti badge baris: synced mencakup karaoke, teks biasa hanya
+/// hasil tanpa timestamp (bukan hasil synced yang kebetulan punya plain).
+fn matches_filter(rec: &Record, filter: LyricFilter) -> bool {
+    match filter {
+        LyricFilter::All => true,
+        LyricFilter::Synced => rec.synced().is_some() || rec.amll_id.is_some(),
+        LyricFilter::Plain => rec.plain_only(),
+    }
+}
+
 /// Submenu yang sedang terbuka di dalam menu.
 /// Status pembaruan aplikasi.
 #[derive(Clone, Debug)]
@@ -2983,11 +2993,7 @@ impl App {
                     .results
                     .iter()
                     .enumerate()
-                    .filter(|(_, r)| match self.search_win.filter {
-                        LyricFilter::All => true,
-                        LyricFilter::Synced => r.rec.usable(),
-                        LyricFilter::Plain => r.rec.plain().is_some(),
-                    })
+                    .filter(|(_, r)| matches_filter(&r.rec, self.search_win.filter))
                     .map(|(i, _)| i)
                     .collect();
 
@@ -3160,14 +3166,7 @@ impl App {
                     .search_win
                     .selected
                     .and_then(|i| self.search_win.results.get(i));
-                let plain_only = sel.is_some_and(|h| {
-                    let r = &h.rec;
-                    r.synced().is_none()
-                        && r.amll_id.is_none()
-                        && r.qq_mid.is_none()
-                        && r.netease_id.is_none()
-                        && r.plain().is_some()
-                });
+                let plain_only = sel.is_some_and(|h| h.rec.plain_only());
                 let can_apply = hit_can_apply(&self.search_win, self.search_win.selected);
                 let batal = egui::Rect::from_min_size(
                     egui::pos2(foot.right() - 16.0 - 150.0 - 8.0 - 88.0, foot.center().y - 20.0),
@@ -5508,6 +5507,27 @@ impl Drop for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_filter_matches_row_badge() {
+        let rec = |json: &str| -> Record { serde_json::from_str(json).unwrap() };
+        let both = rec(
+            r#"{"trackName":"A","syncedLyrics":"[00:01.00] a","plainLyrics":"a"}"#,
+        );
+        let plain = rec(r#"{"trackName":"A","plainLyrics":"a"}"#);
+        let karaoke = rec(r#"{"trackName":"A","amllId":"x"}"#);
+        let remote = rec(r#"{"trackName":"A","qqMid":"m"}"#);
+
+        assert!(matches_filter(&both, LyricFilter::Synced));
+        assert!(!matches_filter(&both, LyricFilter::Plain));
+        assert!(!matches_filter(&plain, LyricFilter::Synced));
+        assert!(matches_filter(&plain, LyricFilter::Plain));
+        assert!(matches_filter(&karaoke, LyricFilter::Synced));
+        assert!(!matches_filter(&karaoke, LyricFilter::Plain));
+        assert!(!matches_filter(&remote, LyricFilter::Synced));
+        assert!(!matches_filter(&remote, LyricFilter::Plain));
+        assert!(matches_filter(&remote, LyricFilter::All));
+    }
 
     #[test]
     fn narrow_width_stacks_more_than_two_lines() {

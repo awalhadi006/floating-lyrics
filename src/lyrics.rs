@@ -565,6 +565,15 @@ impl Record {
             || self.netease_id.is_some()
     }
 
+    /// Hanya teks biasa: tanpa timestamp dan tanpa id sumber remote.
+    pub fn plain_only(&self) -> bool {
+        self.synced().is_none()
+            && self.amll_id.is_none()
+            && self.qq_mid.is_none()
+            && self.netease_id.is_none()
+            && self.plain().is_some()
+    }
+
     /// Baris untuk panel pratinjau: waktu (kosong untuk teks biasa) + teks.
     pub fn preview(&self) -> Vec<(String, String)> {
         if self.synced().is_none() && self.amll_id.is_some() {
