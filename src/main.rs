@@ -1408,6 +1408,10 @@ struct App {
     /// sedang menggeser. Dipakai drag manual supaya window boleh melewati tepi
     /// atas layar; sistem move loop bawaan Windows menahannya di y=0.
     drag_anchor: Option<egui::Vec2>,
+    /// Game mode terakhir kali terdeteksi fullscreen.
+    game_detected: bool,
+    /// Waktu pengecekan game mode terakhir.
+    last_game_check: Instant,
     /// (rect baris lirik yang dirender, at_ms baris itu), diisi ulang tiap frame.
     lyric_hit: Vec<(egui::Rect, i64)>,
 }
@@ -1700,6 +1704,8 @@ impl App {
             lookup_gen: Arc::new(AtomicU64::new(0)),
             file_msg: None,
             drag_anchor: None,
+            game_detected: false,
+            last_game_check: Instant::now(),
             lyric_hit: Vec::new(),
             forced: match std::env::var("FL_FORCE_LOOKUP").as_deref() {
                 Ok("loading") => Some(PanelState::Loading),
@@ -5443,6 +5449,13 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         // eframe memasang WS_CAPTION lagi setelah install(); rapikan tiap frame (no-op kalau sudah bersih).
         hit::enforce_borderless();
+        if self.cfg.game_mode {
+            let now = Instant::now();
+            if now - self.last_game_check >= Duration::from_secs(1) {
+                self.last_game_check = now;
+                self.game_detected = hit::foreground_is_fullscreen();
+            }
+        }
         // Builder hanya bisa always-on-top; status pin dari config diterapkan di sini.
         if !self.level_applied {
             self.level_applied = true;
@@ -5630,11 +5643,13 @@ impl eframe::App for App {
         self.last_panel_w = panel_w;
         let resizing = self.resize_until.is_some_and(|t| Instant::now() < t);
         self.resizing = resizing;
-        let show_chrome = self.menu.is_some()
-            || hit::is_foreground()
-            || resizing
-            || hit::is_sizing()
-            || (!self.cfg.click_through && hovered);
+        let game_hiding = self.cfg.game_mode && self.game_detected;
+        let show_chrome = !game_hiding
+            && (self.menu.is_some()
+                || hit::is_foreground()
+                || resizing
+                || hit::is_sizing()
+                || (!self.cfg.click_through && hovered));
 
         let ppp = ctx.pixels_per_point();
         hit::set_chrome_heights(
@@ -5683,7 +5698,7 @@ impl eframe::App for App {
         );
 
         self.lyric_hit.clear();
-        if !self.hidden {
+        if !self.hidden && !game_hiding {
             let panel_rect = ui.max_rect();
             let bg_op = self.cfg.bg_opacity.clamp(0.1, 1.0);
             let alpha = (chrome * bg_op * 255.0).max(0.0) as u8;

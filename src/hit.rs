@@ -171,6 +171,47 @@ pub fn update_transparency() {
     }
 }
 
+/// Apakah window foreground saat ini adalah window lain yang layar penuh.
+pub fn foreground_is_fullscreen() -> bool {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+
+    let raw = WINDOW.load(Ordering::Relaxed);
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || fg.0 as isize == raw {
+            return false;
+        }
+        let mut win = RECT::default();
+        if GetWindowRect(fg, &mut win).is_err() {
+            return false;
+        }
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut info).as_bool() {
+            return false;
+        }
+        covers_monitor(win, info.rcMonitor)
+    }
+}
+
+/// Coverage ≥90% area monitor dianggap layar penuh.
+fn covers_monitor(win: RECT, mon: RECT) -> bool {
+    let mon_w = (mon.right - mon.left) as i64;
+    let mon_h = (mon.bottom - mon.top) as i64;
+    if mon_w <= 0 || mon_h <= 0 {
+        return false;
+    }
+    let w = (win.right.min(mon.right) - win.left.max(mon.left)).max(0) as i64;
+    let h = (win.bottom.min(mon.bottom) - win.top.max(mon.top)).max(0) as i64;
+    w * h * 10 >= mon_w * mon_h * 9
+}
+
 /// HWND overlay, dipakai sebagai owner dialog file.
 pub fn hwnd() -> Option<HWND> {
     let raw = WINDOW.load(Ordering::Relaxed);
@@ -380,6 +421,64 @@ fn set_window_icon(hwnd: HWND) {
                 Some(LPARAM(icon.0 as isize)),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RECT, covers_monitor};
+
+    fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
+        RECT {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        }
+    }
+
+    #[test]
+    fn exact_monitor_coverage_is_fullscreen() {
+        assert!(covers_monitor(
+            rect(0, 0, 1920, 1080),
+            rect(0, 0, 1920, 1080)
+        ));
+    }
+
+    #[test]
+    fn coverage_at_ninety_percent_is_fullscreen() {
+        assert!(covers_monitor(
+            rect(0, 0, 900, 1000),
+            rect(0, 0, 1000, 1000)
+        ));
+    }
+
+    #[test]
+    fn coverage_just_under_ninety_percent_is_not_fullscreen() {
+        assert!(!covers_monitor(
+            rect(0, 0, 899, 1000),
+            rect(0, 0, 1000, 1000)
+        ));
+    }
+
+    #[test]
+    fn shifted_monitor_coordinates_are_handled() {
+        assert!(covers_monitor(
+            rect(1920, 0, 3840, 1080),
+            rect(1920, 0, 3840, 1080)
+        ));
+        assert!(!covers_monitor(
+            rect(0, 0, 1920, 1080),
+            rect(1920, 0, 3840, 1080)
+        ));
+    }
+
+    #[test]
+    fn window_partially_outside_monitor_is_not_fullscreen() {
+        assert!(!covers_monitor(
+            rect(-200, 0, 800, 1000),
+            rect(0, 0, 1000, 1000)
+        ));
     }
 }
 

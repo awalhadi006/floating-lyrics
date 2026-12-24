@@ -36,6 +36,8 @@ pub struct Config {
     pub source_app: Option<String>,
     /// Mode bersih: hanya lirik, tanpa header/footer/latar panel.
     pub clear_mode: bool,
+    /// Sembunyikan overlay otomatis saat game layar penuh di foreground.
+    pub game_mode: bool,
 }
 
 impl Default for Config {
@@ -56,6 +58,7 @@ impl Default for Config {
             track_offsets: Default::default(),
             source_app: None,
             clear_mode: false,
+            game_mode: false,
             click_through: false,
             karaoke: false,
             word_karaoke: false,
@@ -180,6 +183,21 @@ mod tests {
         assert_eq!(back.text_color, "#FFD84A");
         assert_eq!(back.lines_shown, 2);
         assert!(back.apps.contains(&"chrome".to_string()));
+    }
+
+    #[test]
+    fn legacy_config_without_game_mode_defaults_false() {
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert!(!c.game_mode);
+    }
+
+    #[test]
+    fn game_mode_roundtrips_through_json() {
+        let mut c = Config::default();
+        c.game_mode = true;
+        let json = serde_json::to_string(&c).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert!(back.game_mode);
     }
 
     #[test]
