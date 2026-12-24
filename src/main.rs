@@ -1112,7 +1112,7 @@ fn search_field(
         0.15,
     );
     let text_rect = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 14.0, rect.top() + lerp(4.0, 15.0, t)),
+        egui::pos2(rect.left() + 14.0, rect.top() + 4.0),
         egui::pos2(rect.right() - 10.0, rect.bottom() - 4.0),
     );
     let edit = ui.put(
@@ -1139,7 +1139,7 @@ fn search_field(
     let size = lerp(14.0, 11.0, t);
     let anchor = egui::pos2(
         rect.left() + lerp(14.0, 12.0, t),
-        lerp(rect.center().y, rect.top() + 11.0, t),
+        lerp(rect.center().y, rect.top(), t),
     );
     let color = if focused {
         MINT
@@ -1148,6 +1148,28 @@ fn search_field(
     } else {
         DIM
     };
+    let w = text_w(ui, label, size, false);
+    if t > 0.5 {
+        let l = anchor.x - 4.0;
+        let r = anchor.x + w + 4.0;
+        // Putuskan garis atas di belakang label, seperti label outlined Material.
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(l, rect.top() - 1.5),
+                egui::pos2(r, rect.top()),
+            ),
+            0.0,
+            PANEL_BG,
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(l, rect.top()),
+                egui::pos2(r, rect.top() + 1.5),
+            ),
+            0.0,
+            INPUT_BG,
+        );
+    }
     painter.text(
         anchor,
         Align2::LEFT_CENTER,
