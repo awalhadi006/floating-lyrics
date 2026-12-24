@@ -6,6 +6,7 @@ mod lyrics;
 mod media;
 mod romaji;
 mod sync;
+mod tray;
 mod ttml;
 mod update;
 
@@ -201,6 +202,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             hit::install(cc);
+            tray::install();
             load_fonts(&cc.egui_ctx, &start.font);
             hit::set_passthrough(start.click_through);
             Ok(Box::new(App::new(start, &cc.egui_ctx)))
@@ -5540,6 +5542,12 @@ impl eframe::App for App {
         if !modal && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::H)) {
             self.hidden = false;
         }
+        if hit::take_show() {
+            self.hidden = false;
+        }
+        if hit::take_quit() {
+            self.quit = true;
+        }
         while let Ok(s) = self.rx.try_recv() {
             self.on_snapshot(&ctx, s);
         }
@@ -5836,6 +5844,7 @@ impl eframe::App for App {
             100
         };
         if self.quit {
+            tray::remove();
             self.cfg.save();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -5845,6 +5854,7 @@ impl eframe::App for App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        tray::remove();
         self.cfg.save();
     }
 }

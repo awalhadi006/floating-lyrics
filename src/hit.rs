@@ -4,11 +4,15 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT,
+    HTTOPLEFT, HTTOPRIGHT, WM_APP, WM_COMMAND, WM_LBUTTONUP, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_NCPAINT, WM_RBUTTONUP,
 };
 
 static PASSTHROUGH: AtomicBool = AtomicBool::new(false);
 static FULL: AtomicBool = AtomicBool::new(false);
+static SHOW: AtomicBool = AtomicBool::new(false);
+static QUIT: AtomicBool = AtomicBool::new(false);
+pub const TRAY_MSG: u32 = WM_APP + 1;
 static HEADER_H: AtomicI32 = AtomicI32::new(0);
 static FOOTER_H: AtomicI32 = AtomicI32::new(0);
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -83,6 +87,14 @@ pub fn cursor_over_window() -> bool {
         }
         p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
     }
+}
+
+pub fn take_show() -> bool {
+    SHOW.swap(false, Ordering::Relaxed)
+}
+
+pub fn take_quit() -> bool {
+    QUIT.swap(false, Ordering::Relaxed)
 }
 
 pub fn set_passthrough(on: bool) {
@@ -279,6 +291,28 @@ unsafe extern "system" fn subclass_proc(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
+    if msg == TRAY_MSG {
+        let event = lparam.0 as u32;
+        if event == WM_LBUTTONUP {
+            SHOW.store(true, Ordering::Relaxed);
+        } else if event == WM_RBUTTONUP {
+            crate::tray::show_menu();
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_COMMAND {
+        match (wparam.0 as u32) & 0xFFFF {
+            1 => {
+                SHOW.store(true, Ordering::Relaxed);
+                return LRESULT(0);
+            }
+            2 => {
+                QUIT.store(true, Ordering::Relaxed);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
     if msg == WM_NCHITTEST && FULL.load(Ordering::Relaxed) {
         return LRESULT(-1);
     }
@@ -333,7 +367,7 @@ pub fn enforce_borderless() {
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_BORDER, WS_CAPTION, WS_DLGFRAME,
-        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
 
     let raw = WINDOW.load(Ordering::Relaxed);
@@ -349,8 +383,6 @@ pub fn enforce_borderless() {
     let strip = (WS_CAPTION.0
         | WS_THICKFRAME.0
         | WS_SYSMENU.0
-        | WS_MINIMIZEBOX.0
-        | WS_MAXIMIZEBOX.0
         | WS_BORDER.0
         | WS_DLGFRAME.0) as isize;
     unsafe {
@@ -404,20 +436,16 @@ fn strip_dwm_frame(hwnd: HWND) {
     }
 }
 
-/// Window class tidak punya ikon sendiri, jadi ikon taskbar/alt-tab diambil
-/// dari resource exe (id 1, lihat `assets/app.rc`) lalu dipasang eksplisit.
-fn set_window_icon(hwnd: HWND) {
+/// Ikon resource id 1 (assets/app.rc). None kalau gagal dimuat.
+pub fn load_app_icon() -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
     use windows::Win32::Foundation::HINSTANCE;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, SendMessageW,
-        WM_SETICON,
+        HICON, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW,
     };
 
-    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else {
-        return;
-    };
-    let Ok(icon) = (unsafe {
+    let module = unsafe { GetModuleHandleW(None) }.ok()?;
+    let handle = unsafe {
         LoadImageW(
             Some(HINSTANCE(module.0)),
             windows::core::PCWSTR(1 as *const u16),
@@ -426,7 +454,17 @@ fn set_window_icon(hwnd: HWND) {
             0,
             LR_DEFAULTSIZE | LR_SHARED,
         )
-    }) else {
+    }
+    .ok()?;
+    Some(HICON(handle.0))
+}
+
+/// Window class tidak punya ikon sendiri, jadi ikon taskbar/alt-tab diambil
+/// dari resource exe (id 1, lihat `assets/app.rc`) lalu dipasang eksplisit.
+fn set_window_icon(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{ICON_BIG, ICON_SMALL, SendMessageW, WM_SETICON};
+
+    let Some(icon) = load_app_icon() else {
         return;
     };
     for which in [ICON_SMALL, ICON_BIG] {
