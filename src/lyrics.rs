@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -824,11 +825,11 @@ fn data_base() -> PathBuf {
     base.join("floating-lyrics")
 }
 
-fn cache_dir() -> PathBuf {
+pub fn cache_dir() -> PathBuf {
     data_base().join("cache")
 }
 
-fn manual_dir() -> PathBuf {
+pub fn manual_dir() -> PathBuf {
     data_base().join("manual")
 }
 
@@ -1819,6 +1820,83 @@ pub fn clear_cache() -> usize {
     clear_dir(&cache_dir())
 }
 
+/// Semua pasangan (nama file, isi) dari satu folder (.lrc saja, abaikan .src).
+pub fn dir_dump(dir: &Path) -> BTreeMap<String, String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_lrc = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lrc"));
+        if !is_lrc || !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            out.insert(name.to_string(), text);
+        }
+    }
+    out
+}
+
+/// Tulis semua pasangan (nama file, isi) ke folder; buat folder bila belum ada.
+pub fn dir_restore(dir: &Path, files: &BTreeMap<String, String>) -> usize {
+    if std::fs::create_dir_all(dir).is_err() {
+        return 0;
+    }
+    let mut written = 0;
+    for (name, text) in files {
+        let Some(fname) = Path::new(name).file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if fname != name || name.is_empty() {
+            continue;
+        }
+        if std::fs::write(dir.join(name), text).is_ok() {
+            written += 1;
+        }
+    }
+    written
+}
+
+fn prune_dir(dir: &Path, now: SystemTime, max_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let files: Vec<_> = entries
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .map(|e| e.path())
+        .collect();
+    let mut removed = 0;
+    for path in files {
+        let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age > max_age && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Hapus file cache otomatis ber-mtime > 30 hari. Manual tidak tersentuh.
+pub fn prune_cache() -> usize {
+    prune_dir(
+        &cache_dir(),
+        SystemTime::now(),
+        Duration::from_secs(30 * 24 * 60 * 60),
+    )
+}
+
 const DRAFT_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 #[derive(Serialize, Deserialize)]
@@ -1969,6 +2047,58 @@ mod tests {
         assert!(clear_manual_in(&manual, &key));
         assert!(!manual_path_in(&manual, &key).exists());
         assert!(!clear_manual_in(&manual, &key));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backup_dump_restore_roundtrips_identically() {
+        let root = test_dir("backup");
+        let src = root.join("cache");
+        let dst = root.join("restore");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("aaaaaaaaaaaaaaaa.lrc"), "[00:01.00] satu").unwrap();
+        std::fs::write(src.join("bbbbbbbbbbbbbbbb.lrc"), "[00:02.00] dua").unwrap();
+        std::fs::write(src.join("aaaaaaaaaaaaaaaa.src"), "LRCLIB").unwrap();
+
+        let dump = dir_dump(&src);
+        assert_eq!(dump.len(), 2);
+        assert!(!dump.contains_key("aaaaaaaaaaaaaaaa.src"));
+        assert_eq!(dir_restore(&dst, &dump), 2);
+        assert_eq!(dir_dump(&dst), dump);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_removes_old_cache_keeps_fresh_and_manual() {
+        let root = test_dir("prune");
+        let cache = root.join("cache");
+        let manual = root.join("manual");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&manual).unwrap();
+        let old = cache.join("old.lrc");
+        let fresh = cache.join("fresh.lrc");
+        let manual_old = manual.join("old.lrc");
+        for p in [&old, &fresh, &manual_old] {
+            std::fs::write(p, "[00:01.00] x").unwrap();
+        }
+        let now = SystemTime::now();
+        let old_time = now - Duration::from_secs(40 * 24 * 60 * 60);
+        for p in [&old, &manual_old] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+
+        assert_eq!(
+            prune_dir(&cache, now, Duration::from_secs(30 * 24 * 60 * 60)),
+            1
+        );
+        assert!(!old.exists());
+        assert!(fresh.exists());
+        assert!(manual_old.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

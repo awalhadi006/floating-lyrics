@@ -103,6 +103,51 @@ impl Config {
     }
 }
 
+pub type FileMap = std::collections::BTreeMap<String, String>;
+
+/// Isi berkas backup versi 1 (lihat `docs/superpowers/plans/2026-12-22-task4-backup-prune.md`).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Backup {
+    pub version: u32,
+    pub config: Config,
+    pub cache: FileMap,
+    pub manual: FileMap,
+}
+
+pub fn export_backup(cfg: &Config, cache: FileMap, manual: FileMap) -> String {
+    serde_json::to_string_pretty(&Backup {
+        version: 1,
+        config: cfg.clone(),
+        cache,
+        manual,
+    })
+    .unwrap_or_default()
+}
+
+/// Parse dan validasi backup; `None` = bentuk/versi/nama file tidak valid.
+pub fn parse_backup(json: &str) -> Option<Backup> {
+    let b: Backup = serde_json::from_str(json).ok()?;
+    if b.version != 1 {
+        return None;
+    }
+    if !b
+        .cache
+        .keys()
+        .chain(b.manual.keys())
+        .all(|k| safe_backup_name(k))
+    {
+        return None;
+    }
+    Some(b)
+}
+
+/// Kunci backup harus nama file `.lrc` polos (cegah path traversal saat restore).
+fn safe_backup_name(name: &str) -> bool {
+    name.len() > 4
+        && name.ends_with(".lrc")
+        && Path::new(name).file_name().and_then(|s| s.to_str()) == Some(name)
+}
+
 pub fn parse_hex(hex: &str) -> Option<egui::Color32> {
     let h = hex.trim_start_matches('#');
     if h.len() != 6 {
@@ -141,6 +186,40 @@ mod tests {
     fn missing_file_gives_defaults() {
         let c = Config::load_from(Path::new("no-such-file.json"));
         assert_eq!(c.width, 720.0);
+    }
+
+    #[test]
+    fn backup_roundtrips_config_and_files() {
+        let mut cfg = Config::default();
+        cfg.font_size = 55.0;
+        cfg.track_offsets.insert("judul|artis".into(), 500);
+        let cache = FileMap::from([
+            ("0123456789abcdef.lrc".into(), "[00:01.00] a".into()),
+            ("fedcba9876543210.lrc".into(), "[00:02.00] b".into()),
+        ]);
+        let manual = FileMap::from([("1111222233334444.lrc".into(), "[00:03.00] c".into())]);
+        let json = export_backup(&cfg, cache.clone(), manual.clone());
+        let b = parse_backup(&json).unwrap();
+        assert_eq!(b.config, cfg);
+        assert_eq!(b.cache, cache);
+        assert_eq!(b.manual, manual);
+    }
+
+    #[test]
+    fn invalid_backup_leaves_config_unchanged() {
+        let current = Config::default();
+        let mut cfg = current.clone();
+        for bad in [
+            "bukan json",
+            r#"{"version":1,"config":{}}"#,
+            r#"{"version":2,"config":{},"cache":{},"manual":{}}"#,
+            r#"{"version":1,"config":{},"cache":{"../evil.lrc":"x"},"manual":{}}"#,
+        ] {
+            if let Some(b) = parse_backup(bad) {
+                cfg = b.config;
+            }
+            assert_eq!(cfg, current);
+        }
     }
 
     #[test]

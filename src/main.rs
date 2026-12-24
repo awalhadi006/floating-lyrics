@@ -160,6 +160,10 @@ fn active_word_wipe(words: &[Word], pos: Duration) -> Option<(usize, f32)> {
 
 fn main() -> eframe::Result {
     let mut cfg = Config::load();
+    // Prune cache otomatis > 30 hari di background supaya frame pertama cepat.
+    std::thread::spawn(|| {
+        lyrics::prune_cache();
+    });
     // Tata letak baru (header + 5 baris + footer) butuh ruang; jendela lama
     // 720x150 dari config sebelumnya tidak bisa memuatnya.
     // Ruang untuk header + baris mode + footer.
@@ -749,31 +753,85 @@ fn paint_search_off(painter: &egui::Painter, center: egui::Pos2, size: f32, colo
     painter.line_segment([c + egui::vec2(x, -x), c + egui::vec2(-x, x)], stroke);
 }
 
-/// Dialog buka file Windows (comdlg32), tanpa dependency baru.
-fn pick_lrc(owner: windows::Win32::Foundation::HWND) -> Option<std::path::PathBuf> {
+/// Dialog buka/simpan file Windows (comdlg32), tanpa dependency baru.
+fn pick_file(
+    owner: windows::Win32::Foundation::HWND,
+    filter: &str,
+    save: bool,
+    default_name: Option<&str>,
+) -> Option<std::path::PathBuf> {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::UI::Controls::Dialogs::{
-        GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
-    let filter: Vec<u16> = "Lirik (*.lrc)\0*.lrc\0Semua file\0*.*\0\0"
-        .encode_utf16()
-        .collect();
+    let filter: Vec<u16> = filter.encode_utf16().collect();
     let mut buf = vec![0u16; 32 * 1024];
+    if let Some(name) = default_name {
+        for (i, u) in name.encode_utf16().enumerate() {
+            buf[i] = u;
+        }
+    }
+    let mut flags = OFN_EXPLORER | OFN_PATHMUSTEXIST;
+    flags |= if save {
+        OFN_OVERWRITEPROMPT
+    } else {
+        OFN_FILEMUSTEXIST
+    };
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
         lpstrFilter: PCWSTR(filter.as_ptr()),
         lpstrFile: PWSTR(buf.as_mut_ptr()),
         nMaxFile: buf.len() as u32,
-        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
+        Flags: flags,
         ..Default::default()
     };
-    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    let ok = unsafe {
+        if save {
+            GetSaveFileNameW(&mut ofn)
+        } else {
+            GetOpenFileNameW(&mut ofn)
+        }
+    };
     if !ok.as_bool() {
         return None;
     }
     let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
     (len > 0).then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+}
+
+fn pick_lrc(owner: windows::Win32::Foundation::HWND) -> Option<std::path::PathBuf> {
+    pick_file(
+        owner,
+        "Lirik (*.lrc)\0*.lrc\0Semua file\0*.*\0\0",
+        false,
+        None,
+    )
+}
+
+const JSON_FILTER: &str = "Backup JSON (*.json)\0*.json\0Semua file\0*.*\0\0";
+
+/// Tanggal UTC `YYYYMMDD` untuk nama berkas backup default.
+fn ymd_from_unix(secs: u64) -> String {
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}{m:02}{d:02}")
+}
+
+fn today_ymd() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    ymd_from_unix(secs)
 }
 
 /// File .lrc kadang UTF-16 (BOM) atau UTF-8 (dengan/tanpa BOM).
@@ -1324,6 +1382,8 @@ struct App {
     editor: EditorWin,
     /// Ketukan pertama tombol bersihkan cache di menu (konfirmasi dua ketuk).
     clear_armed: Option<Instant>,
+    /// Backup tervalidasi yang menunggu ketukan kedua impor: (waktu, isi).
+    import_armed: Option<(Instant, config::Backup)>,
     search_tx: Sender<SearchMsg>,
     search_rx: Receiver<SearchMsg>,
     /// Nomor pencarian terakhir; hasil dengan nomor lama dibuang.
@@ -1628,6 +1688,7 @@ impl App {
             sync_win: SyncWin::default(),
             editor: EditorWin::default(),
             clear_armed: None,
+            import_armed: None,
             search_tx,
             search_rx,
             search_gen: 0,
@@ -1879,6 +1940,76 @@ impl App {
     fn clear_lyrics_cache(&mut self, ctx: &egui::Context) {
         lyrics::clear_cache();
         self.retry_lookup(ctx);
+    }
+
+    /// Tulis cache, lirik manual, dan config ke satu berkas JSON pilihan user.
+    fn export_backup_dialog(&mut self) {
+        let Some(owner) = hit::hwnd() else {
+            return;
+        };
+        let default = format!("floating-lyrics-backup-{}.json", today_ymd());
+        let Some(path) = pick_file(owner, JSON_FILTER, true, Some(&default)) else {
+            return;
+        };
+        let json = config::export_backup(
+            &self.cfg,
+            lyrics::dir_dump(&lyrics::cache_dir()),
+            lyrics::dir_dump(&lyrics::manual_dir()),
+        );
+        let (msg, dur) = match std::fs::write(&path, json) {
+            Ok(()) => ("backup diekspor".to_string(), 2.4),
+            Err(_) => ("gagal menulis backup".to_string(), 3.5),
+        };
+        self.toast = Some((msg, Instant::now(), dur));
+    }
+
+    /// Pilih dan validasi backup; konfirmasi ketukan kedua dilakukan di menu.
+    fn arm_import_dialog(&mut self) {
+        let Some(owner) = hit::hwnd() else {
+            return;
+        };
+        let Some(path) = pick_file(owner, JSON_FILTER, false, None) else {
+            return;
+        };
+        let parsed = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| config::parse_backup(&s));
+        match parsed {
+            Some(backup) => {
+                self.import_armed = Some((Instant::now(), backup));
+                self.toast = Some((
+                    "backup valid — klik \"Impor backup\" lagi untuk konfirmasi".into(),
+                    Instant::now(),
+                    4.0,
+                ));
+            }
+            None => {
+                self.import_armed = None;
+                self.toast = Some((
+                    "backup tidak valid (JSON rusak atau versi beda)".into(),
+                    Instant::now(),
+                    3.5,
+                ));
+            }
+        }
+    }
+
+    /// Terapkan backup tervalidasi: tulis file lirik lalu ganti config.
+    fn apply_import(&mut self, ctx: &egui::Context, backup: config::Backup) {
+        let cache = lyrics::dir_restore(&lyrics::cache_dir(), &backup.cache);
+        let manual = lyrics::dir_restore(&lyrics::manual_dir(), &backup.manual);
+        self.cfg = backup.config;
+        self.cfg.save();
+        load_fonts(ctx, &self.cfg.font);
+        hit::set_passthrough(self.cfg.click_through);
+        self.source.store(Arc::new(self.cfg.source_app.clone()));
+        self.level_applied = false;
+        self.retry_lookup(ctx);
+        self.toast = Some((
+            format!("backup diimpor · {cache} cache, {manual} manual"),
+            Instant::now(),
+            3.0,
+        ));
     }
 
     /// Ulangi lookup lagu aktif tanpa menghapus cache.
@@ -5185,6 +5316,33 @@ impl App {
                         ) {
                             self.clear_armed = Some(Instant::now());
                         }
+                        if menu_row(ui, "Ekspor backup…", None, false) {
+                            self.export_backup_dialog();
+                            close = true;
+                        }
+                        let import_armed = self
+                            .import_armed
+                            .as_ref()
+                            .is_some_and(|(t, _)| t.elapsed() < Duration::from_secs(8));
+                        if !import_armed {
+                            self.import_armed = None;
+                        }
+                        if import_armed {
+                            if menu_row(
+                                ui,
+                                "Yakin? Impor backup",
+                                Some(("klik lagi", DANGER)),
+                                true,
+                            ) {
+                                if let Some((_, backup)) = self.import_armed.take() {
+                                    self.apply_import(ctx, backup);
+                                }
+                                close = true;
+                            }
+                        } else if menu_row(ui, "Impor backup…", None, false) {
+                            self.arm_import_dialog();
+                            close = true;
+                        }
                         if menu_row(ui, "Ambil ulang: Boidu", None, false) {
                             self.refetch_from(ctx, "boidu");
                             close = true;
@@ -5658,6 +5816,12 @@ impl Drop for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_default_name_date_is_utc_ymd() {
+        assert_eq!(ymd_from_unix(0), "19700101");
+        assert_eq!(ymd_from_unix(1_709_164_800), "20240229");
+    }
 
     #[test]
     fn search_filter_matches_row_badge() {
