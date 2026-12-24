@@ -1104,14 +1104,21 @@ fn search_field(
     request_focus: bool,
 ) -> egui::Response {
     ui.painter().rect_filled(rect, 10.0, INPUT_BG);
+    let edit_id = ui.make_persistent_id(id);
+    let focused_before = ui.memory(|m| m.has_focus(edit_id));
+    let t = ui.ctx().animate_bool_with_time(
+        ui.scope_id().with(id),
+        focused_before || !text.is_empty(),
+        0.15,
+    );
     let text_rect = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 14.0, rect.top() + 4.0),
+        egui::pos2(rect.left() + 14.0, rect.top() + lerp(4.0, 15.0, t)),
         egui::pos2(rect.right() - 10.0, rect.bottom() - 4.0),
     );
     let edit = ui.put(
         text_rect,
         egui::TextEdit::singleline(text)
-            .id_salt(id)
+            .id(edit_id)
             .frame(egui::Frame::NONE)
             .font(FontId::proportional(14.0))
             .text_color(FG)
@@ -1122,10 +1129,6 @@ fn search_field(
         edit.request_focus();
     }
     let focused = edit.has_focus();
-    let active = focused || !text.is_empty();
-    let t = ui
-        .ctx()
-        .animate_bool_with_time(ui.scope_id().with(id), active, 0.15);
     let painter = ui.painter();
     painter.rect_stroke(
         rect,
@@ -1136,11 +1139,11 @@ fn search_field(
     let size = lerp(14.0, 11.0, t);
     let anchor = egui::pos2(
         rect.left() + lerp(14.0, 12.0, t),
-        lerp(rect.center().y, rect.top() - 6.0, t),
+        lerp(rect.center().y, rect.top() + 11.0, t),
     );
     let color = if focused {
         MINT
-    } else if active {
+    } else if !text.is_empty() {
         NEXT_FG
     } else {
         DIM
