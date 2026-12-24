@@ -176,7 +176,9 @@ pub fn foreground_is_fullscreen() -> bool {
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowRect, IsZoomed,
+    };
 
     let raw = WINDOW.load(Ordering::Relaxed);
     unsafe {
@@ -184,6 +186,10 @@ pub fn foreground_is_fullscreen() -> bool {
         if fg.0.is_null() || fg.0 as isize == raw {
             return false;
         }
+        let mut class_buf = [0u16; 64];
+        let class_len = GetClassNameW(fg, &mut class_buf).max(0) as usize;
+        let class = String::from_utf16_lossy(&class_buf[..class_len.min(class_buf.len())]);
+        let shell = fg == GetShellWindow() || is_shell_class(&class);
         let mut win = RECT::default();
         if GetWindowRect(fg, &mut win).is_err() {
             return false;
@@ -196,8 +202,19 @@ pub fn foreground_is_fullscreen() -> bool {
         if !GetMonitorInfoW(mon, &mut info).as_bool() {
             return false;
         }
-        covers_monitor(win, info.rcMonitor)
+        is_fullscreen_window(win, info.rcMonitor, IsZoomed(fg).as_bool(), shell)
     }
+}
+
+fn is_shell_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+fn is_fullscreen_window(win: RECT, mon: RECT, zoomed: bool, shell: bool) -> bool {
+    !zoomed && !shell && covers_monitor(win, mon)
 }
 
 /// Coverage ≥90% area monitor dianggap layar penuh.
@@ -426,7 +443,7 @@ fn set_window_icon(hwnd: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::{RECT, covers_monitor};
+    use super::{RECT, covers_monitor, is_fullscreen_window, is_shell_class};
 
     fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
         RECT {
@@ -479,6 +496,44 @@ mod tests {
             rect(-200, 0, 800, 1000),
             rect(0, 0, 1000, 1000)
         ));
+    }
+
+    #[test]
+    fn maximized_window_is_not_fullscreen() {
+        assert!(!is_fullscreen_window(
+            rect(0, 0, 1920, 1080),
+            rect(0, 0, 1920, 1080),
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn desktop_shell_is_not_fullscreen() {
+        assert!(!is_fullscreen_window(
+            rect(0, 0, 1920, 1080),
+            rect(0, 0, 1920, 1080),
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn normal_fullscreen_window_passes() {
+        assert!(is_fullscreen_window(
+            rect(0, 0, 1920, 1080),
+            rect(0, 0, 1920, 1080),
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn shell_window_classes_are_excluded() {
+        for class in ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+            assert!(is_shell_class(class), "{class}");
+        }
+        assert!(!is_shell_class("Chrome_WidgetWin_1"));
     }
 }
 
