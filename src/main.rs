@@ -2571,6 +2571,17 @@ impl App {
         }
     }
 
+    /// Hapus lirik manual lagu aktif lalu kembali ke hasil otomatis.
+    fn restore_auto_lyrics(&mut self, ctx: &egui::Context) {
+        let Some(key) = self.current.clone() else {
+            return;
+        };
+        lyrics::clear_manual(&key);
+        self.manual = false;
+        self.toast = Some(("kembali ke lirik otomatis".into(), Instant::now(), 1.8));
+        self.retry_lookup(ctx);
+    }
+
     /// Jendela "Edit Lirik": sunting LRC/teks lalu simpan sebagai lirik manual.
     fn editor_window(&mut self, ctx: &egui::Context) {
         if !self.editor.open {
@@ -2876,7 +2887,7 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 
-    /// Jendela "Cari Lagu" (viewport kedua, 880x560 pt).
+    /// Jendela "Cari Lagu" (viewport kedua, 880x608 pt).
     fn search_window(&mut self, ctx: &egui::Context) {
         if !self.search_win.open {
             return;
@@ -2884,6 +2895,7 @@ impl App {
         let mut close = false;
         let mut do_search = false;
         let mut apply = false;
+        let mut revert_auto = false;
         let mut want_preview = None;
 
         let mut builder = egui::ViewportBuilder::default()
@@ -3267,7 +3279,18 @@ impl App {
                     egui::pos2(foot.right() - 16.0 - 150.0, foot.center().y - 20.0),
                     egui::vec2(150.0, 40.0),
                 );
-                let left_w = (batal.left() - foot.left() - 32.0).max(60.0);
+                let has_manual = self
+                    .current
+                    .as_ref()
+                    .is_some_and(lyrics::manual_exists);
+                let auto_btn = has_manual.then(|| {
+                    egui::Rect::from_min_size(
+                        egui::pos2(batal.left() - 10.0 - 172.0, foot.center().y - 20.0),
+                        egui::vec2(172.0, 40.0),
+                    )
+                });
+                let left_limit = auto_btn.map_or(batal.left(), |r| r.left());
+                let left_w = (left_limit - foot.left() - 32.0).max(60.0);
                 ui.painter().text(
                     egui::pos2(foot.left() + 16.0, foot.center().y),
                     Align2::LEFT_CENTER,
@@ -3275,6 +3298,11 @@ impl App {
                     FontId::proportional(12.0),
                     DIM,
                 );
+                if let Some(r) = auto_btn {
+                    if pill(ui, "sw-auto", r, "Kembali ke otomatis", MENU_HOVER, FG, true) {
+                        revert_auto = true;
+                    }
+                }
                 if pill(ui, "sw-batal", batal, "Batal", MENU_HOVER, FG, true) {
                     close = true;
                 }
@@ -3309,7 +3337,10 @@ impl App {
         if apply {
             self.apply_search_pick(ctx);
         }
-        if close {
+        if revert_auto {
+            self.restore_auto_lyrics(ctx);
+        }
+        if close || revert_auto {
             self.search_win.open = false;
             self.search_win.placed = false;
             self.search_win.pending_apply = None;
