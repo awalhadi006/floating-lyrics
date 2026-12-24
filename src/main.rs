@@ -4730,7 +4730,7 @@ impl App {
                     .find(|(r, _)| r.contains(p))
                     .map(|&(_, at)| at)
             });
-            if let Some(at_ms) = hit_line {
+            if !self.cfg.karaoke && let Some(at_ms) = hit_line {
                 self.calibrate_to(at_ms);
                 return;
             }
