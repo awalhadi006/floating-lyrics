@@ -1101,24 +1101,11 @@ fn search_field(
     rect: egui::Rect,
     text: &mut String,
     label: &str,
-    icon: bool,
     request_focus: bool,
 ) -> egui::Response {
     ui.painter().rect_filled(rect, 10.0, INPUT_BG);
-    let text_x = if icon { 36.0 } else { 14.0 };
-    if icon {
-        paint_icon(
-            ui.painter(),
-            egui::Rect::from_center_size(
-                egui::pos2(rect.left() + 22.0, rect.center().y),
-                egui::vec2(18.0, 18.0),
-            ),
-            Icon::Search,
-            DIM,
-        );
-    }
     let text_rect = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + text_x, rect.top() + 4.0),
+        egui::pos2(rect.left() + 14.0, rect.top() + 4.0),
         egui::pos2(rect.right() - 10.0, rect.bottom() - 4.0),
     );
     let edit = ui.put(
@@ -1148,8 +1135,8 @@ fn search_field(
     );
     let size = lerp(14.0, 11.0, t);
     let anchor = egui::pos2(
-        rect.left() + lerp(text_x, 12.0, t),
-        lerp(rect.center().y, rect.top(), t),
+        rect.left() + lerp(14.0, 12.0, t),
+        lerp(rect.center().y, rect.top() - 6.0, t),
     );
     let color = if focused {
         MINT
@@ -1158,12 +1145,6 @@ fn search_field(
     } else {
         DIM
     };
-    let w = text_w(ui, label, size, false);
-    let label_rect = egui::Rect::from_min_max(
-        egui::pos2(anchor.x - 4.0, anchor.y - size * 0.7),
-        egui::pos2(anchor.x + w + 4.0, anchor.y + size * 0.7),
-    );
-    painter.rect_filled(label_rect, 0.0, INPUT_BG);
     painter.text(
         anchor,
         Align2::LEFT_CENTER,
@@ -2999,7 +2980,6 @@ impl App {
                     title_rect,
                     &mut self.search_win.title,
                     "Nama lagu",
-                    true,
                     focus_field,
                 );
                 let edit_artist = search_field(
@@ -3008,7 +2988,6 @@ impl App {
                     artist_rect,
                     &mut self.search_win.artist,
                     "Nama artis",
-                    false,
                     false,
                 );
                 // Saat kotak teks tidak fokus, panah/Enter mengendalikan daftar.
