@@ -1261,6 +1261,8 @@ struct App {
     /// sedang menggeser. Dipakai drag manual supaya window boleh melewati tepi
     /// atas layar; sistem move loop bawaan Windows menahannya di y=0.
     drag_anchor: Option<egui::Vec2>,
+    /// (rect baris lirik yang dirender, at_ms baris itu), diisi ulang tiap frame.
+    lyric_hit: Vec<(egui::Rect, i64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1425,6 +1427,11 @@ fn lrc_from_stamps(lines: &[String], stamps: &[Option<Duration>]) -> String {
     out
 }
 
+/// Offset yang membuat baris `at_ms` mulai pada posisi mentah `now_ms`.
+fn calibrate_offset(now_ms: i64, at_ms: i64) -> i64 {
+    (at_ms - now_ms).clamp(-30_000, 30_000)
+}
+
 /// Isi awal editor: lirik aktif dikembalikan ke bentuk LRC.
 fn lyrics_to_lrc(l: &Lyrics) -> String {
     l.lines
@@ -1543,6 +1550,7 @@ impl App {
             lookup_gen: Arc::new(AtomicU64::new(0)),
             file_msg: None,
             drag_anchor: None,
+            lyric_hit: Vec::new(),
             forced: match std::env::var("FL_FORCE_LOOKUP").as_deref() {
                 Ok("loading") => Some(PanelState::Loading),
                 Ok("missing") => Some(PanelState::Missing),
@@ -1650,6 +1658,24 @@ impl App {
 
     fn bump_offset(&mut self, delta: i64) {
         self.cfg.offset_ms = (self.cfg.offset_ms + delta).clamp(-30_000, 30_000);
+        if let Some(k) = self.current.as_ref() {
+            self.cfg
+                .track_offsets
+                .insert(Self::offset_key(k), self.cfg.offset_ms);
+        }
+        self.last_offset_at = Some(Instant::now());
+        self.toast = Some((
+            format!("offset {:+.1} dtk", self.cfg.offset_ms as f32 / 1000.0),
+            Instant::now(),
+            1.6,
+        ));
+        self.cfg.save();
+    }
+
+    /// Atur offset supaya baris ber-at_ms ini mulai sekarang; clamp ±30 dtk.
+    fn calibrate_to(&mut self, at_ms: i64) {
+        let now_ms = self.clock.now(Instant::now()).as_millis() as i64;
+        self.cfg.offset_ms = calibrate_offset(now_ms, at_ms);
         if let Some(k) = self.current.as_ref() {
             self.cfg
                 .track_offsets
@@ -4196,6 +4222,7 @@ impl App {
         let mut active_words: Option<&[Word]> = None;
         let mut want: [String; SLOTS] = std::array::from_fn(|_| String::new());
         let mut want_roman: [Option<String>; SLOTS] = std::array::from_fn(|_| None);
+        let mut line_at: [Option<i64>; SLOTS] = [None; SLOTS];
         match (loaded, cur_idx) {
             (Some(l), Some(i)) if !line_ended => {
                 active_words = l.lines.get(i).map(|ln| ln.words.as_slice());
@@ -4214,6 +4241,7 @@ impl App {
                         if let Some(line) = l.lines.get(j as usize) {
                             *text = line.text.clone();
                             want_roman[slot] = line.roman.clone();
+                            line_at[slot] = Some(line.at.as_millis() as i64);
                         }
                     }
                 }
@@ -4406,6 +4434,12 @@ impl App {
             if !self.shown[k].is_empty() {
                 let f = if animating { e } else { 1.0 };
                 let center = egui::pos2(rect.center().x, cy);
+                if let Some(at_ms) = line_at[k] {
+                    self.lyric_hit.push((
+                        egui::Rect::from_center_size(center, egui::vec2(max_w, heights[k])),
+                        at_ms,
+                    ));
+                }
                 let color = tint(base, f * slot_fade * if k == CENTER { pulse } else { 1.0 });
                 if show_dots && k == CENTER {
                     self.draw_dots(ui, center, sizes[k], color);
@@ -4690,6 +4724,16 @@ impl App {
             .map_or(egui::Pos2::ZERO, |r| r.min);
 
         if ctx.input(|i| i.pointer.secondary_clicked()) {
+            let hit_line = ctx.input(|i| i.pointer.interact_pos()).and_then(|p| {
+                self.lyric_hit
+                    .iter()
+                    .find(|(r, _)| r.contains(p))
+                    .map(|&(_, at)| at)
+            });
+            if let Some(at_ms) = hit_line {
+                self.calibrate_to(at_ms);
+                return;
+            }
             self.menu = ctx
                 .input(|i| i.pointer.interact_pos())
                 .map(|p| origin + p.to_vec2());
@@ -5374,6 +5418,7 @@ impl eframe::App for App {
             if hit::is_sizing() { 0.0 } else { CHROME_ANIM },
         );
 
+        self.lyric_hit.clear();
         if !self.hidden {
             let panel_rect = ui.max_rect();
             let bg_op = self.cfg.bg_opacity.clamp(0.1, 1.0);
@@ -5756,6 +5801,14 @@ mod tests {
             lrc_from_stamps(&lines, &stamps),
             "[00:01.23]satu\n[01:05.00]tiga\n"
         );
+    }
+
+    #[test]
+    fn calibrate_offset_aligns_line_to_now_and_clamps() {
+        assert_eq!(calibrate_offset(10_000, 12_500), 2_500);
+        assert_eq!(calibrate_offset(10_000, 9_000), -1_000);
+        assert_eq!(calibrate_offset(0, 60_000), 30_000);
+        assert_eq!(calibrate_offset(60_000, 0), -30_000);
     }
 
     #[test]
