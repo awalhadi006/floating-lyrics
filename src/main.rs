@@ -5286,6 +5286,19 @@ impl App {
                             self.cfg.save();
                             close = true;
                         }
+                        if menu_row(
+                            ui,
+                            "Game mode",
+                            self.cfg.game_mode.then_some(("✓", MINT)),
+                            false,
+                        ) {
+                            self.cfg.game_mode = !self.cfg.game_mode;
+                            if !self.cfg.game_mode {
+                                self.game_detected = false;
+                            }
+                            self.cfg.save();
+                            close = true;
+                        }
                         menu_sep(ui);
 
                         let manual_hint = self
