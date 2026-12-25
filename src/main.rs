@@ -2347,6 +2347,7 @@ impl App {
         if !self.sync_win.open {
             return;
         }
+        let game_hiding = self.cfg.game_mode && self.game_detected;
         let mut builder = egui::ViewportBuilder::default()
             .with_title("Sinkronkan Lirik")
             .with_inner_size([720.0, 560.0])
@@ -2354,6 +2355,7 @@ impl App {
             .with_transparent(true)
             .with_always_on_top()
             .with_active(true)
+            .with_visible(!game_hiding)
             .with_resizable(false);
         let mut newly_placed = false;
         if !self.sync_win.placed {
@@ -2376,7 +2378,7 @@ impl App {
             builder,
             |ui, _class| {
                 ui.ctx().set_visuals(egui::Visuals::dark());
-                if newly_placed {
+                if newly_placed && !game_hiding {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 // Input viewport ini, bukan root: jendela sync punya fokus sendiri.
@@ -2735,6 +2737,7 @@ impl App {
         if !self.editor.open {
             return;
         }
+        let game_hiding = self.cfg.game_mode && self.game_detected;
         let mut builder = egui::ViewportBuilder::default()
             .with_title("Edit Lirik")
             .with_inner_size([760.0, 620.0])
@@ -2742,6 +2745,7 @@ impl App {
             .with_transparent(true)
             .with_always_on_top()
             .with_active(true)
+            .with_visible(!game_hiding)
             .with_resizable(false);
         if !self.editor.placed {
             if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
@@ -3040,6 +3044,7 @@ impl App {
         if !self.search_win.open {
             return;
         }
+        let game_hiding = self.cfg.game_mode && self.game_detected;
         let mut close = false;
         let mut do_search = false;
         let mut apply = false;
@@ -3053,6 +3058,7 @@ impl App {
             .with_transparent(true)
             .with_always_on_top()
             .with_active(true)
+            .with_visible(!game_hiding)
             .with_resizable(false);
         let mut newly_placed = false;
         if !self.search_win.placed {
@@ -3072,7 +3078,7 @@ impl App {
             builder,
             |ui, _class| {
                 ui.ctx().set_visuals(egui::Visuals::dark());
-                if newly_placed {
+                if newly_placed && !game_hiding {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 let rect = ui.max_rect();
@@ -5764,31 +5770,33 @@ impl eframe::App for App {
         self.editor_window(&ctx);
 
         // Toast singkat (offset berubah, lirik manual dipakai, info per-kata).
-        if let Some((msg, t, dur)) = self.toast.clone() {
-            let age = t.elapsed().as_secs_f32();
-            if age > dur {
-                self.toast = None;
-            } else {
-                let fade_out = 0.5_f32.min(dur * 0.4);
-                let a = ((dur - age) / fade_out).clamp(0.0, 1.0);
-                let rect = ui.max_rect();
-                let w = text_w(ui, &msg, 13.0, true) + 28.0;
-                let c = egui::pos2(rect.center().x, rect.bottom() - FOOTER_H - 26.0);
-                let r = egui::Rect::from_center_size(c, egui::vec2(w, 28.0));
-                ui.painter().rect_filled(
-                    r,
-                    14.0,
-                    Color32::from_rgba_unmultiplied(0x1e, 0x20, 0x29, (a * 245.0) as u8),
-                );
-                ui.painter().text(
-                    c,
-                    Align2::CENTER_CENTER,
-                    &msg,
-                    FontId::new(13.0, egui::FontFamily::Name(SEMI.into())),
-                    Color32::from_rgba_unmultiplied(0x8c, 0xf0, 0xcf, (a * 255.0) as u8),
-                );
+        if !game_hiding {
+            if let Some((msg, t, dur)) = self.toast.clone() {
+                let age = t.elapsed().as_secs_f32();
+                if age > dur {
+                    self.toast = None;
+                } else {
+                    let fade_out = 0.5_f32.min(dur * 0.4);
+                    let a = ((dur - age) / fade_out).clamp(0.0, 1.0);
+                    let rect = ui.max_rect();
+                    let w = text_w(ui, &msg, 13.0, true) + 28.0;
+                    let c = egui::pos2(rect.center().x, rect.bottom() - FOOTER_H - 26.0);
+                    let r = egui::Rect::from_center_size(c, egui::vec2(w, 28.0));
+                    ui.painter().rect_filled(
+                        r,
+                        14.0,
+                        Color32::from_rgba_unmultiplied(0x1e, 0x20, 0x29, (a * 245.0) as u8),
+                    );
+                    ui.painter().text(
+                        c,
+                        Align2::CENTER_CENTER,
+                        &msg,
+                        FontId::new(13.0, egui::FontFamily::Name(SEMI.into())),
+                        Color32::from_rgba_unmultiplied(0x8c, 0xf0, 0xcf, (a * 255.0) as u8),
+                    );
+                }
+                ctx.request_repaint();
             }
-            ctx.request_repaint();
         }
 
         // Hover dipantau dari kursor OS, jadi tetap butuh repaint walau musik
