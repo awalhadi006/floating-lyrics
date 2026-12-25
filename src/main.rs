@@ -2051,7 +2051,8 @@ impl App {
                     }
                 }
             }
-            let list = dedup_hits(hits);
+            let mut list = dedup_hits(hits);
+            list.truncate(50);
             let _ = tx.send(SearchMsg::Done { seq, hits: got_any.then_some(list) });
         });
     }
@@ -2085,6 +2086,7 @@ impl App {
         self.manual = true;
         self.lyrics.store(Arc::new(Lookup::Found(parsed)));
         self.search_win.open = false;
+        self.search_win.results.clear();
         self.search_win.pending_apply = None;
     }
 
@@ -2134,6 +2136,7 @@ impl App {
         };
         self.manual = true;
         self.search_win.open = false;
+        self.search_win.results.clear();
         if let Some(key) = &self.current {
             lyrics::save_manual(key, &lrc, &source);
         }
@@ -2154,6 +2157,7 @@ impl App {
             return;
         }
         self.search_win.open = false;
+        self.search_win.results.clear();
         let title = self
             .current
             .as_ref()
@@ -2198,6 +2202,7 @@ impl App {
         self.sync_win.open = false;
         self.sync_win.placed = false;
         self.search_win.open = false;
+        self.search_win.results.clear();
     }
 
     /// Jendela "Sinkronkan Lirik": stempel manual baris teks biasa.
@@ -3346,6 +3351,7 @@ impl App {
         }
         if close || revert_auto {
             self.search_win.open = false;
+            self.search_win.results.clear();
             self.search_win.placed = false;
             self.search_win.pending_apply = None;
         }
