@@ -598,6 +598,8 @@ impl Record {
             || self.amll_id.is_some()
             || self.qq_mid.is_some()
             || self.netease_id.is_some()
+            || self.yt_video_id.is_some()
+            || self.kugou_hash.is_some()
     }
 
     /// Hanya teks biasa: tanpa timestamp dan tanpa id sumber remote.
@@ -606,6 +608,8 @@ impl Record {
             && self.amll_id.is_none()
             && self.qq_mid.is_none()
             && self.netease_id.is_none()
+            && self.yt_video_id.is_none()
+            && self.kugou_hash.is_none()
             && self.plain().is_some()
     }
 
@@ -619,6 +623,12 @@ impl Record {
         }
         if self.synced().is_none() && self.netease_id.is_some() {
             return vec![(String::new(), "Lirik NetEase diambil saat dipilih".into())];
+        }
+        if self.synced().is_none() && self.yt_video_id.is_some() {
+            return vec![(String::new(), "Lirik YouTube Music diambil saat dipilih".into())];
+        }
+        if self.synced().is_none() && self.kugou_hash.is_some() {
+            return vec![(String::new(), "Lirik KuGou diambil saat dipilih".into())];
         }
         if let Some(lrc) = self.synced() {
             return preview_lines(lrc);
@@ -1043,6 +1053,8 @@ const PROVIDERS: &[(&str, Provider)] = &[
     ("LyricsPlus", lyricsplus_get),
     ("AMLL", amll_get),
     ("LRCMux", lrcmux_get),
+    ("YouTube Music", youtube_music_get),
+    ("KuGou", kugou_get),
     ("LRCLIB", lrclib_get),
     ("LRCLIB", lrclib_search),
     ("Netease", netease_get),
@@ -1055,6 +1067,22 @@ fn search_query(key: &TrackKey) -> String {
     } else {
         format!("{} {}", key.title, key.artist)
     }
+}
+
+fn youtube_music_get(agent: &ureq::Agent, key: &TrackKey) -> (bool, Option<String>) {
+    ytmusic::provider_get(agent, key)
+}
+
+fn kugou_get(agent: &ureq::Agent, key: &TrackKey) -> (bool, Option<String>) {
+    kugou::provider_get(agent, key)
+}
+
+pub fn search_youtube_music(query: &str) -> Option<Vec<Record>> {
+    ytmusic::search(query)
+}
+
+pub fn search_kugou(query: &str) -> Option<Vec<Record>> {
+    kugou::search(query)
 }
 
 fn lrclib_get(agent: &ureq::Agent, key: &TrackKey) -> (bool, Option<String>) {
@@ -1797,6 +1825,10 @@ pub fn fetch_remote_lrc(rec: &Record) -> Option<String> {
         fetch_qq_lrc(mid)
     } else if let Some(id) = rec.netease_id {
         fetch_netease_lrc(id)
+    } else if let Some(vid) = &rec.yt_video_id {
+        ytmusic::fetch_lyrics(vid)
+    } else if rec.kugou_hash.is_some() {
+        kugou::fetch_record(rec)
     } else {
         None
     }
@@ -2883,5 +2915,27 @@ mod tests {
         assert_eq!(cache_path(&a), cache_path(&b));
         b.duration_s = Some(201);
         assert_ne!(cache_path(&a), cache_path(&b));
+    }
+
+    #[test]
+    fn record_remote_yt_kugou_flags() {
+        let yt: Record = serde_json::from_str(r#"{"trackName":"A","ytVideoId":"vid"}"#).unwrap();
+        let kg: Record = serde_json::from_str(r#"{"trackName":"A","kugouHash":"hash"}"#).unwrap();
+        for r in [&yt, &kg] {
+            assert!(r.usable());
+            assert!(!r.plain_only());
+        }
+        assert_eq!(yt.preview()[0].1, "Lirik YouTube Music diambil saat dipilih");
+        assert_eq!(kg.preview()[0].1, "Lirik KuGou diambil saat dipilih");
+        assert!(fetch_remote_lrc(&Record::default()).is_none());
+    }
+
+    #[test]
+    fn providers_place_yt_kugou_after_word_sources_before_lrclib() {
+        let names: Vec<&str> = PROVIDERS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, [
+            "Boidu", "LyricsPlus", "AMLL", "LRCMux", "YouTube Music", "KuGou",
+            "LRCLIB", "LRCLIB", "Netease", "QQ Music",
+        ]);
     }
 }
