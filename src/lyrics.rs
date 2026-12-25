@@ -5,6 +5,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+mod ytmusic;
+
 const UA: &str = "FloatingLyrics/0.1 (local desktop app)";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -549,6 +551,12 @@ pub struct Record {
     /// Hasil pencarian NetEase; lirik diambil terpisah berdasarkan id.
     #[serde(default)]
     pub netease_id: Option<u64>,
+    /// Hasil pencarian YouTube Music; lirik diambil terpisah berdasarkan videoId.
+    #[serde(default)]
+    pub yt_video_id: Option<String>,
+    /// Hasil pencarian KuGou; lirik diambil terpisah berdasarkan hash.
+    #[serde(default)]
+    pub kugou_hash: Option<String>,
 }
 
 impl Default for Record {
@@ -563,6 +571,8 @@ impl Default for Record {
             amll_id: None,
             qq_mid: None,
             netease_id: None,
+            yt_video_id: None,
+            kugou_hash: None,
         }
     }
 }
@@ -1330,6 +1340,8 @@ fn parse_netease_search(body: &str) -> Option<Vec<Record>> {
                     amll_id: None,
                     qq_mid: None,
                     netease_id: Some(song.id),
+                    yt_video_id: None,
+                    kugou_hash: None,
                 })
             })
             .collect(),
@@ -1547,6 +1559,8 @@ pub fn search_amll(query: &str) -> Option<Vec<Record>> {
                     amll_id: Some(id),
                     qq_mid: None,
                     netease_id: None,
+                    yt_video_id: None,
+                    kugou_hash: None,
                 })
             })
             .collect(),
@@ -1618,6 +1632,8 @@ fn parse_qq_search(body: &str) -> Option<Vec<Record>> {
                     amll_id: None,
                     qq_mid: Some(mid),
                     netease_id: None,
+                    yt_video_id: None,
+                    kugou_hash: None,
                 })
             })
             .collect(),

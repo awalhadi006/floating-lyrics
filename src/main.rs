@@ -6175,6 +6175,8 @@ mod tests {
                 amll_id: None,
                 qq_mid: None,
                 netease_id: None,
+                yt_video_id: None,
+                kugou_hash: None,
             },
             source: source.into(),
             score,
