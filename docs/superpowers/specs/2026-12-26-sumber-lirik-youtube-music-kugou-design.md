@@ -53,27 +53,45 @@ Modul baru di `src/lyrics.rs` (fungsi privat, tanpa dependency baru):
     `track_name`, `artist_name`, `album_name`, `duration` (detik), dan field baru
     `yt_video_id`.
 
-- `ytmusic_lyrics_for_video(agent, video_id) -> Option<String>`
+- `ytmusic_lyrics_for_video(agent, video_id) -> Option<YtMusicLyrics>`
   1. `POST .../next` body `{videoId, playlistId: "RDAMVM{videoId}", isAudioOnly: true}`.
   2. Cari `tabRenderer` berjudul "Lyrics" (case-insensitive); ambil
      `browseEndpoint { browseId, params }`.
   3. `POST .../browse` sebagai client anonim `ANDROID_MUSIC`
      (`clientVersion: "7.21.50"`, header `X-YouTube-Client-Name: 21`).
      Ini yang mengembalikan `timedLyricsData`; client web hanya memberi teks polos.
-  4. Ubah `timedLyricsData` jadi LRC `[mm:ss.xx]baris`, urut waktu, lewati baris
-     kosong dan penanda `♪`. Teks asli dipertahankan (tidak diterjemahkan).
-     Teks polos tanpa timestamp tidak dipakai karena tidak bisa ditampilkan
-     sebagai lirik tersinkron.
+  4. Ada `timedLyricsData` → `Timed(lrc)`: ubah jadi LRC `[mm:ss.xx]baris`, urut
+     waktu, lewati baris kosong dan penanda `♪`. Teks asli dipertahankan.
+     Tidak ada → fallback teks polos `Plain(teks)`: ambil `description` dari
+     `musicDescriptionShelfRenderer` di respons mobile, kalau tidak ada minta
+     ulang lewat client `WEB_REMIX` dan ambil shelf yang sama (urutan fallback
+     BitChord). Buang penanda `♪`, rapikan baris kosong.
 
 - Provider otomatis `youtube_music_get(agent, key)`:
   - Query = judul + artis dari SMTC.
   - Skor kandidat dengan `score()` yang sudah ada, batasi durasi ±15 detik dan
     judul harus cocok.
-  - Coba maksimal 2 kandidat teratas sampai ada yang punya lirik timed.
+  - Coba maksimal 2 kandidat teratas sampai ada yang punya lirik `Timed`.
+  - Hanya `Timed` yang dihitung sebagai hasil. Lirik polos tidak masuk pencarian
+    otomatis karena tidak bisa ditampilkan sebagai lirik tersinkron; user
+    mengambilnya lewat jendela "Cari Lagu".
 
 - Pencarian manual `search_youtube_music(query) -> Option<Vec<Record>>`:
   hasil pencarian lagu YouTube Music apa adanya, dengan skor dari UI yang sudah
-  ada.
+  ada. Hasil yang hanya punya lirik polos tetap bisa dipakai lewat alur di
+  bawah.
+
+- Pratinjau/pemakaian hasil `yt_video_id` (lirik polos memakai fitur yang ada):
+  - `fetch_remote_lrc()` mengembalikan LRC timed bila ada; bila tidak, teks
+    polos `Plain`.
+  - Pratinjau menampilkan baris polos dengan timestamp kosong (seperti
+    `plain_lyrics` sekarang).
+  - Saat dipakai: hasil `Timed` disimpan dan ditampilkan seperti remote lain.
+    Hasil polos tidak lewat `apply_remote_lrc` (yang menolak teks tanpa
+    timestamp), melainkan memanggil `open_sync` yang sudah ada. Tombol pakai
+    berubah menjadi "Sinkronkan", jendela "Sinkronkan Lirik" terbuka, user
+    menstempel baris sambil lagu berjalan, lalu tersimpan sebagai lirik
+    "Sinkron manual".
 
 ### KuGou
 
@@ -111,7 +129,9 @@ Modul baru di `src/lyrics.rs`:
   `usable()`, `plain_only()`, `preview()`, `remote_needs_preview()`, dan badge
   baris hasil di `src/main.rs` ikut menganggap keduanya sebagai sumber remote
   (badge "Lirik online", pratinjau diambil saat dipilih).
-- `fetch_remote_lrc()` menangani dua field baru itu.
+- `fetch_remote_lrc()` menangani dua field baru itu. Untuk `yt_video_id` hasilnya
+  bisa LRC timed atau teks polos. `apply_search_pick()` mengecek apakah pratinjau
+  punya timestamp: kalau tidak, panggil `open_sync` alih-alih `apply_remote_lrc`.
 - `PROVIDERS` urutannya:
   `Boidu`, `LyricsPlus`, `AMLL`, `LRCMux`, `YouTube Music`, `KuGou`,
   `LRCLIB`, `LRCLIB`, `Netease`, `QQ Music`.
@@ -135,10 +155,13 @@ Modul baru di `src/lyrics.rs`:
 
 - `cargo check`
 - `cargo test`: unit test parser/konversi memakai cuplikan respons asli
-  (pencarian YouTube Music, `timedLyricsData` → LRC, decode base64 KuGou,
-  pembuangan kredit dan deteksi instrumental).
+  (pencarian YouTube Music, `timedLyricsData` → LRC, fallback teks polos dari
+  `musicDescriptionShelfRenderer`, decode base64 KuGou, pembuangan kredit dan
+  deteksi instrumental).
 - `cargo build --release --target-dir "D:\floating-lyrics\target"`.
-- Uji visual jendela "Cari Lagu" dengan sumber baru.
+- Uji visual jendela "Cari Lagu" dengan sumber baru, termasuk hasil YouTube
+  Music yang hanya teks polos: tombol "Sinkronkan" membuka jendela "Sinkronkan
+  Lirik" dan hasil stempel tersimpan sebagai "Sinkron manual".
 
 ## Pekerjaan rumah berikutnya
 
