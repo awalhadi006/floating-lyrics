@@ -5,6 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+mod kugou;
 mod ytmusic;
 
 const UA: &str = "FloatingLyrics/0.1 (local desktop app)";
