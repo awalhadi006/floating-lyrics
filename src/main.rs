@@ -1978,7 +1978,7 @@ impl App {
             Some(backup) => {
                 self.import_armed = Some((Instant::now(), backup));
                 self.toast = Some((
-                    "backup valid — klik \"Impor backup\" lagi untuk konfirmasi".into(),
+                    "backup valid — impor menimpa lirik yang sama, file lain tetap; klik \"Impor backup\" lagi".into(),
                     Instant::now(),
                     4.0,
                 ));

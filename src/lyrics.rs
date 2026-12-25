@@ -1820,7 +1820,7 @@ pub fn clear_cache() -> usize {
     clear_dir(&cache_dir())
 }
 
-/// Semua pasangan (nama file, isi) dari satu folder (.lrc saja, abaikan .src).
+/// Semua pasangan (nama file, isi) dari satu folder (.lrc dan sidecar .src).
 pub fn dir_dump(dir: &Path) -> BTreeMap<String, String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return BTreeMap::new();
@@ -1830,7 +1830,7 @@ pub fn dir_dump(dir: &Path) -> BTreeMap<String, String> {
         let path = entry.path();
         let is_lrc = path
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("lrc"));
+            .is_some_and(|e| e.eq_ignore_ascii_case("lrc") || e.eq_ignore_ascii_case("src"));
         if !is_lrc || !path.is_file() {
             continue;
         }
@@ -2061,9 +2061,12 @@ mod tests {
         std::fs::write(src.join("aaaaaaaaaaaaaaaa.src"), "LRCLIB").unwrap();
 
         let dump = dir_dump(&src);
-        assert_eq!(dump.len(), 2);
-        assert!(!dump.contains_key("aaaaaaaaaaaaaaaa.src"));
-        assert_eq!(dir_restore(&dst, &dump), 2);
+        assert_eq!(dump.len(), 3);
+        assert_eq!(
+            dump.get("aaaaaaaaaaaaaaaa.src").map(String::as_str),
+            Some("LRCLIB")
+        );
+        assert_eq!(dir_restore(&dst, &dump), 3);
         assert_eq!(dir_dump(&dst), dump);
         let _ = std::fs::remove_dir_all(&root);
     }

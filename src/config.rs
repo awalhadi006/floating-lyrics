@@ -141,10 +141,10 @@ pub fn parse_backup(json: &str) -> Option<Backup> {
     Some(b)
 }
 
-/// Kunci backup harus nama file `.lrc` polos (cegah path traversal saat restore).
+/// Kunci backup harus nama file `.lrc`/`.src` polos (cegah path traversal saat restore).
 fn safe_backup_name(name: &str) -> bool {
     name.len() > 4
-        && name.ends_with(".lrc")
+        && (name.ends_with(".lrc") || name.ends_with(".src"))
         && Path::new(name).file_name().and_then(|s| s.to_str()) == Some(name)
 }
 
@@ -214,6 +214,7 @@ mod tests {
             r#"{"version":1,"config":{}}"#,
             r#"{"version":2,"config":{},"cache":{},"manual":{}}"#,
             r#"{"version":1,"config":{},"cache":{"../evil.lrc":"x"},"manual":{}}"#,
+            r#"{"version":1,"config":{},"cache":{"../evil.src":"x"},"manual":{}}"#,
         ] {
             if let Some(b) = parse_backup(bad) {
                 cfg = b.config;
