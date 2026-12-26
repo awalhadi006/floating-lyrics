@@ -1,4 +1,5 @@
 use super::*;
+use super::ui_overlay::has_word_timing;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Icon {
