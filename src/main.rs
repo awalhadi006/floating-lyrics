@@ -1,4 +1,4 @@
-#![windows_subsystem = "windows"]
+﻿#![windows_subsystem = "windows"]
 
 mod config;
 mod hit;
@@ -202,7 +202,6 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             hit::install(cc);
-            tray::install();
             load_fonts(&cc.egui_ctx, &start.font);
             hit::set_passthrough(start.click_through);
             Ok(Box::new(App::new(start, &cc.egui_ctx)))
@@ -656,10 +655,10 @@ fn clip_text(ui: &egui::Ui, text: &str, size: f32, strong: bool, max_w: f32) -> 
         return text.to_string();
     }
     let mut s = text.to_string();
-    while !s.is_empty() && text_w(ui, &format!("{s}…"), size, strong) > max_w {
+    while !s.is_empty() && text_w(ui, &format!("{s}â€¦"), size, strong) > max_w {
         s.pop();
     }
-    format!("{}…", s.trim_end())
+    format!("{}â€¦", s.trim_end())
 }
 
 fn mmss(secs: f64) -> String {
@@ -880,7 +879,7 @@ impl PanelState {
 
     fn copy(self) -> (&'static str, &'static str) {
         match self {
-            Self::Loading => ("Mencari lirik…", "Menghubungi LRCLIB untuk lagu ini."),
+            Self::Loading => ("Mencari lirikâ€¦", "Menghubungi LRCLIB untuk lagu ini."),
             Self::Missing => (
                 "Lirik tidak ditemukan",
                 "Lagu ini belum ada di LRCLIB. Coba cari dengan judul lain, atau buka file .lrc sendiri.",
@@ -1021,7 +1020,7 @@ fn dedup_hits(mut hits: Vec<SearchHit>) -> Vec<SearchHit> {
     hits
 }
 
-/// Satu hasil pencarian: judul + artis · album · sumber · skor, durasi, badge jenis lirik.
+/// Satu hasil pencarian: judul + artis Â· album Â· sumber Â· skor, durasi, badge jenis lirik.
 fn search_row(ui: &mut egui::Ui, hit: &SearchHit, selected: bool) -> egui::Response {
     let rec = &hit.rec;
     let (rect, resp) =
@@ -1093,7 +1092,7 @@ fn search_row(ui: &mut egui::Ui, hit: &SearchHit, selected: bool) -> egui::Respo
     if !rec.album_name.is_empty() {
         sub_parts.push(rec.album_name.clone());
     }
-    let sub = sub_parts.join(" · ");
+    let sub = sub_parts.join(" Â· ");
     painter.text(
         egui::pos2(rect.left() + 12.0, rect.center().y + 11.0),
         Align2::LEFT_CENTER,
@@ -1317,13 +1316,15 @@ struct App {
     lyrics: Arc<ArcSwap<Lookup>>,
     current: Option<TrackKey>,
     hidden: bool,
+    /// `hidden` berasal dari "Sembunyikan sampai ganti lagu" (bukan tutup ke tray).
+    hide_until_change: bool,
     menu: Option<egui::Pos2>,
     /// Submenu yang sedang terbuka (warna/font/baris).
     menu_sub: Option<MenuSub>,
     /// Menu dihitung per frame; frame pertama dipakai untuk menunggu fokus.
     menu_frames: u32,
     /// Waktu menu terakhir ditutup karena kehilangan fokus (bukan Esc/klik).
-    /// Klik pada tombol ⋮ tepat setelahnya adalah bagian dari aksi tutup itu
+    /// Klik pada tombol â‹® tepat setelahnya adalah bagian dari aksi tutup itu
     /// sendiri, jadi diabaikan supaya menu tidak langsung terbuka lagi.
     menu_closed_at: Option<Instant>,
     /// Tinggi isi menu hasil pengukuran frame lalu (window mengikutinya).
@@ -1532,7 +1533,7 @@ struct EditorWin {
     dirty: bool,
     /// Kapan terakhir teks berubah; draft ditulis setelah jeda 800 ms.
     draft_at: Option<Instant>,
-    /// Ketukan pertama Esc/✕ saat ada perubahan belum disimpan.
+    /// Ketukan pertama Esc/âœ• saat ada perubahan belum disimpan.
     close_armed_at: Option<Instant>,
     error: Option<String>,
     /// Teks biasa (tanpa timestamp) siap dikirim ke Tap Sinkron.
@@ -1620,7 +1621,7 @@ fn track_label(k: &TrackKey) -> String {
     if k.artist.is_empty() {
         k.title.clone()
     } else {
-        format!("{} — {}", k.title, k.artist)
+        format!("{} â€” {}", k.title, k.artist)
     }
 }
 
@@ -1656,6 +1657,7 @@ impl App {
             lyrics: Arc::new(ArcSwap::from_pointee(Lookup::Missing)),
             current: None,
             hidden: false,
+            hide_until_change: false,
             menu: None,
             menu_sub: None,
             menu_frames: 0,
@@ -1741,7 +1743,10 @@ impl App {
         if changed {
             self.current = key.clone();
             self.clock.reset();
-            self.hidden = false;
+            if self.hide_until_change {
+                self.hidden = false;
+                self.hide_until_change = false;
+            }
             self.manual = false;
             self.active_idx = None;
             self.scroll_y = 0.0;
@@ -1830,7 +1835,7 @@ impl App {
         self.cfg.save();
     }
 
-    /// Atur offset supaya baris ber-at_ms ini mulai sekarang; clamp ±30 dtk.
+    /// Atur offset supaya baris ber-at_ms ini mulai sekarang; clamp Â±30 dtk.
     fn calibrate_to(&mut self, at_ms: i64) {
         let now_ms = self.clock.now(Instant::now()).as_millis() as i64;
         self.cfg.offset_ms = calibrate_offset(now_ms, at_ms);
@@ -1986,7 +1991,7 @@ impl App {
             Some(backup) => {
                 self.import_armed = Some((Instant::now(), backup));
                 self.toast = Some((
-                    "backup valid — impor menimpa lirik yang sama, file lain tetap; klik \"Impor backup\" lagi".into(),
+                    "backup valid â€” impor menimpa lirik yang sama, file lain tetap; klik \"Impor backup\" lagi".into(),
                     Instant::now(),
                     4.0,
                 ));
@@ -2014,7 +2019,7 @@ impl App {
         self.level_applied = false;
         self.retry_lookup(ctx);
         self.toast = Some((
-            format!("backup diimpor · {cache} cache, {manual} manual"),
+            format!("backup diimpor Â· {cache} cache, {manual} manual"),
             Instant::now(),
             3.0,
         ));
@@ -2139,7 +2144,7 @@ impl App {
                 ("NetEase", lyrics::search_netease),
                 ("QQ Music", lyrics::search_qq),
             ];
-            // Langkah = sumber × variasi kueri (+1 LRCMux), dicari berurutan
+            // Langkah = sumber Ã— variasi kueri (+1 LRCMux), dicari berurutan
             // supaya bisa melapor progres dan berhenti di antara langkah.
             let total = sources.len() * queries.len().max(1) + 1;
             let mut step = 0;
@@ -2152,7 +2157,7 @@ impl App {
                     seq,
                     step,
                     total,
-                    label: format!("LRCMux · {q_title} {q_artist}"),
+                    label: format!("LRCMux Â· {q_title} {q_artist}"),
                 });
                 if let Some(recs) = lyrics::search_lrcmux(&q_title, &q_artist) {
                     got_any = true;
@@ -2174,7 +2179,7 @@ impl App {
                         seq,
                         step,
                         total,
-                        label: format!("{label} · {q}"),
+                        label: format!("{label} Â· {q}"),
                     });
                     if let Some(recs) = search(q) {
                         got_any = true;
@@ -2302,7 +2307,7 @@ impl App {
             .as_ref()
             .map(|k| match k.artist.as_str() {
                 "" => k.title.clone(),
-                a => format!("{} — {}", k.title, a),
+                a => format!("{} â€” {}", k.title, a),
             })
             .unwrap_or_else(|| "Tanpa lagu aktif".into());
         self.sync_win = SyncWin {
@@ -2465,7 +2470,7 @@ impl App {
 
                 // Status bar + hint
                 let status = format!(
-                    "{} dari {} baris · posisi {:02}:{:02}.{:02}",
+                    "{} dari {} baris Â· posisi {:02}:{:02}.{:02}",
                     self.sync_win.stamps.iter().filter(|s| s.is_some()).count(),
                     total,
                     self.position().as_secs() / 60,
@@ -2482,7 +2487,7 @@ impl App {
                 painter.text(
                     egui::pos2(rect.right() - 16.0, head.bottom() + 22.0),
                     Align2::RIGHT_CENTER,
-                    "Spasi stempel · Backspace undo · Enter simpan · Esc batal",
+                    "Spasi stempel Â· Backspace undo Â· Enter simpan Â· Esc batal",
                     FontId::proportional(12.0),
                     DIM,
                 );
@@ -2852,7 +2857,7 @@ impl App {
                 painter.text(
                     egui::pos2(rect.right() - 16.0, head.bottom() + 22.0),
                     Align2::RIGHT_CENTER,
-                    "Ctrl+Enter simpan · Esc tutup · draft otomatis",
+                    "Ctrl+Enter simpan Â· Esc tutup Â· draft otomatis",
                     FontId::proportional(12.0),
                     DIM,
                 );
@@ -2894,7 +2899,7 @@ impl App {
                                         .text_color(FG)
                                         .hint_text(
                                             egui::RichText::new(
-                                                "Tempel lirik LRC ([mm:ss.xx] baris) atau teks biasa…",
+                                                "Tempel lirik LRC ([mm:ss.xx] baris) atau teks biasaâ€¦",
                                             )
                                             .size(13.5)
                                             .color(DIM),
@@ -3014,7 +3019,7 @@ impl App {
                         } else {
                             self.editor.close_armed_at = Some(Instant::now());
                             self.editor.error = Some(
-                                "Ada perubahan belum disimpan. Tekan Esc atau ✕ lagi untuk menutup."
+                                "Ada perubahan belum disimpan. Tekan Esc atau âœ• lagi untuk menutup."
                                     .into(),
                             );
                             if close_requested {
@@ -3212,14 +3217,14 @@ impl App {
                 let status = if self.search_win.busy {
                     match &self.search_win.progress {
                         Some((label, step, total, start)) => {
-                            format!("Mencari… {label} · {step}/{total} · {:.0}s", start.elapsed().as_secs_f32())
+                            format!("Mencariâ€¦ {label} Â· {step}/{total} Â· {:.0}s", start.elapsed().as_secs_f32())
                         }
-                        None => "Mencari…".to_string(),
+                        None => "Mencariâ€¦".to_string(),
                     }
                 } else if self.search_win.failed {
                     "Gagal menghubungi sumber lirik".to_string()
                 } else {
-                    format!("{count} hasil · LRCLIB + AMLL + NetEase + QQ Music + LRCMux")
+                    format!("{count} hasil Â· LRCLIB + AMLL + NetEase + QQ Music + LRCMux")
                 };
                 ui.painter().text(
                     egui::pos2(crow.right() - 16.0, crow.center().y),
@@ -3297,7 +3302,7 @@ impl App {
                     ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
                     if visible.is_empty() {
                         let msg = if self.search_win.busy {
-                            "Mencari di LRCLIB, AMLL, NetEase, QQ Music…"
+                            "Mencari di LRCLIB, AMLL, NetEase, QQ Musicâ€¦"
                         } else if self.search_win.failed {
                             "Tidak bisa menghubungi sumber lirik. Coba lagi."
                         } else if self.search_win.results.is_empty() {
@@ -3362,7 +3367,7 @@ impl App {
                                     Vec::new()
                                 }
                                 _ => {
-                                    notice = Some(format!("Mengambil lirik {}…", h.source));
+                                    notice = Some(format!("Mengambil lirik {}â€¦", h.source));
                                     Vec::new()
                                 }
                             }
@@ -3417,7 +3422,7 @@ impl App {
                 let detected = self
                     .current
                     .as_ref()
-                    .map(|k| format!("Terdeteksi dari SMTC: {} — {}", k.title, k.artist))
+                    .map(|k| format!("Terdeteksi dari SMTC: {} â€” {}", k.title, k.artist))
                     .unwrap_or_else(|| "Belum ada lagu terdeteksi".to_string());
                 let sel = self
                     .search_win
@@ -3463,7 +3468,7 @@ impl App {
                 let pending = self.search_win.pending_apply.is_some()
                     && self.search_win.pending_apply == self.search_win.selected;
                 let apply_label = if pending {
-                    "Mengambil lirik…"
+                    "Mengambil lirikâ€¦"
                 } else if plain_only {
                     "Sinkronkan"
                 } else {
@@ -3553,7 +3558,7 @@ impl App {
     }
 
     fn header_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: egui::Rect) {
-        // Mockup rev2: satu baris 56 px — ikon, judul · artis, status, lalu
+        // Mockup rev2: satu baris 56 px â€” ikon, judul Â· artis, status, lalu
         // pin / cari / menu / sembunyikan ke kanan. Tanpa transport, tanpa
         // tutup (keluar ada di menu floating).
         let painter = ui.painter().clone();
@@ -3731,10 +3736,16 @@ impl App {
             if close_resp.hovered() { DANGER } else { NEXT_FG },
         );
         if close_resp.on_hover_text("Tutup").clicked() {
-            self.quit = true;
+            if self.cfg.close_to_tray {
+                self.drag_anchor = None;
+                self.hidden = true;
+                self.hide_until_change = false;
+            } else {
+                self.quit = true;
+            }
         }
 
-        // Judul · artis (disusut dengan ellipsis), lalu sumber lirik di kanan.
+        // Judul Â· artis (disusut dengan ellipsis), lalu sumber lirik di kanan.
         let title_x0 = left + icon_sz + 8.0;
         let loaded = self.lyrics.load();
         let status = match &**loaded {
@@ -3744,10 +3755,10 @@ impl App {
                 if l.source.is_empty() {
                     kind.to_string()
                 } else {
-                    format!("{kind} · {}", l.source)
+                    format!("{kind} Â· {}", l.source)
                 }
             }
-            Lookup::Loading => "Mencari lirik…".to_string(),
+            Lookup::Loading => "Mencari lirikâ€¦".to_string(),
             _ => "Tanpa lirik".to_string(),
         };
         let status_font = FontId::proportional(11.5);
@@ -3766,7 +3777,7 @@ impl App {
         let artist_part = if artist.is_empty() {
             String::new()
         } else {
-            format!(" · {artist}")
+            format!(" Â· {artist}")
         };
         let artist_w = text_w(ui, &artist_part, 13.0, false);
         let title_avail = (title_max_w - artist_w).max(40.0);
@@ -4103,7 +4114,7 @@ impl App {
         }
 
         // Baris kontrol: sejajarkan transport + offset di baris yang sama
-        // dengan grup mode/toggle di kiri (dulu baris terpisah → tidak lurus).
+        // dengan grup mode/toggle di kiri (dulu baris terpisah â†’ tidak lurus).
         let ob_w = lerp(52.0, 40.0, t);
         let ob_h = 36.0;
         // Label offset dipendekkan saat sempit; nilainya tetap terbaca.
@@ -4155,7 +4166,7 @@ impl App {
             egui::pos2(right_x + ob_w + 6.0 + label_w + 6.0, row2_y),
             egui::vec2(ob_w, ob_h),
         );
-        if offset_btn(ui, minus, "−0,5", "Geser lirik 0,5 detik lebih awal") {
+        if offset_btn(ui, minus, "âˆ’0,5", "Geser lirik 0,5 detik lebih awal") {
             self.bump_offset(-500);
         }
         painter.text(
@@ -4376,7 +4387,7 @@ impl App {
         for i in 0..3usize {
             let x = center.x + (i as f32 - 1.0) * step;
             // Semua titik searah (naik bersama, turun bersama) tapi diberi
-            // jeda fase kecil berurutan kiri → tengah → kanan agar bergelombang.
+            // jeda fase kecil berurutan kiri â†’ tengah â†’ kanan agar bergelombang.
             let y = center.y - (t * 4.0 - i as f32 * 0.9).sin() * size * 0.16;
             self.draw_text_wrapped(
                 ui,
@@ -4505,7 +4516,7 @@ impl App {
                         PanelState::Missing.copy().0.to_string()
                     } else {
                         let artist = clean_artist(&self.snap.artist)
-                            .map(|a| format!(" — {a}"))
+                            .map(|a| format!(" â€” {a}"))
                             .unwrap_or_default();
                         format!(
                             "{}{}",
@@ -4517,7 +4528,7 @@ impl App {
                         )
                     }
                 } else {
-                    "waiting for media…".to_string()
+                    "waiting for mediaâ€¦".to_string()
                 };
             }
         }
@@ -4774,7 +4785,7 @@ impl App {
             let artist = if k.artist.is_empty() {
                 String::new()
             } else {
-                format!(" — {}", k.artist)
+                format!(" â€” {}", k.artist)
             };
             clip_text(
                 ui,
@@ -4786,7 +4797,7 @@ impl App {
         });
 
         let labels: &[&str] = match state {
-            PanelState::Missing => &["Cari manual", "Buka file .lrc…"],
+            PanelState::Missing => &["Cari manual", "Buka file .lrcâ€¦"],
             PanelState::Failed => &["Coba lagi", "Cari manual"],
             PanelState::Loading => &[],
         };
@@ -5065,7 +5076,7 @@ impl App {
                             .show(ui, |ui| {
                         ui.set_width(MENU_W - 24.0);
 
-                        if menu_row(ui, "Cari lagu…", Some(("Ctrl+F", DIM)), false) {
+                        if menu_row(ui, "Cari laguâ€¦", Some(("Ctrl+F", DIM)), false) {
                             self.open_search();
                             close = true;
                         }
@@ -5073,7 +5084,7 @@ impl App {
                         if menu_row(
                             ui,
                             "Selalu di atas",
-                            self.cfg.topmost.then_some(("✓", MINT)),
+                            self.cfg.topmost.then_some(("âœ“", MINT)),
                             false,
                         ) {
                             self.set_topmost(!self.cfg.topmost);
@@ -5099,7 +5110,7 @@ impl App {
                             if menu_row(
                                 ui,
                                 "Sumber pemutar: Otomatis",
-                                auto.then_some(("✓", MINT)),
+                                auto.then_some(("âœ“", MINT)),
                                 false,
                             ) {
                                 self.set_source(None);
@@ -5112,7 +5123,7 @@ impl App {
                                     .as_deref()
                                     .is_some_and(|a| a.eq_ignore_ascii_case(&s.app_id));
                                 let label = app_label(&s.app_id);
-                                let hint = if s.playing { "▶" } else { "⏸" };
+                                let hint = if s.playing { "â–¶" } else { "â¸" };
                                 let hint = (hint, if sel { MINT } else { DIM });
                                 if menu_row(ui, &label, Some(hint), false) {
                                     self.set_source(Some(s.app_id.clone()));
@@ -5122,7 +5133,7 @@ impl App {
                         }
                         // Tombol dulu; transliterasi belum ada sumbernya.
                         let roman_hint = if self.cfg.romanize {
-                            ("✓", MINT)
+                            ("âœ“", MINT)
                         } else {
                             ("R", DIM)
                         };
@@ -5133,7 +5144,7 @@ impl App {
                         if menu_row(
                             ui,
                             "Mode karaoke",
-                            self.cfg.karaoke.then_some(("✓", MINT)),
+                            self.cfg.karaoke.then_some(("âœ“", MINT)),
                             false,
                         ) {
                             self.cfg.karaoke = !self.cfg.karaoke;
@@ -5190,7 +5201,7 @@ impl App {
                                 }
                             }
                         }
-                        let rows = format!("{} ›", self.cfg.lines_shown.clamp(1, 3));
+                        let rows = format!("{} â€º", self.cfg.lines_shown.clamp(1, 3));
                         if menu_row(ui, "Jumlah baris", Some((&rows, DIM)), false) {
                             self.menu_sub = if sub == Some(MenuSub::Rows) {
                                 None
@@ -5211,7 +5222,7 @@ impl App {
                         if menu_row(
                             ui,
                             "Latar teks",
-                            self.cfg.backdrop.then_some(("✓", MINT)),
+                            self.cfg.backdrop.then_some(("âœ“", MINT)),
                             false,
                         ) {
                             self.cfg.backdrop = !self.cfg.backdrop;
@@ -5281,7 +5292,7 @@ impl App {
                         if menu_row(
                             ui,
                             "Sembunyikan saat jeda",
-                            self.cfg.hide_paused.then_some(("✓", MINT)),
+                            self.cfg.hide_paused.then_some(("âœ“", MINT)),
                             false,
                         ) {
                             self.cfg.hide_paused = !self.cfg.hide_paused;
@@ -5291,13 +5302,18 @@ impl App {
                         if menu_row(
                             ui,
                             "Game mode",
-                            self.cfg.game_mode.then_some(("✓", MINT)),
+                            self.cfg.game_mode.then_some(("âœ“", MINT)),
                             false,
                         ) {
                             self.cfg.game_mode = !self.cfg.game_mode;
                             if !self.cfg.game_mode {
                                 self.game_detected = false;
                             }
+                            "Tutup ke tray",
+                            self.cfg.close_to_tray.then_some(("âœ“", MINT)),
+                            false,
+                        ) {
+                            self.cfg.close_to_tray = !self.cfg.close_to_tray;
                             self.cfg.save();
                             close = true;
                         }
@@ -5308,7 +5324,7 @@ impl App {
                             .as_ref()
                             .is_some_and(lyrics::manual_exists)
                             .then_some(("manual", MINT));
-                        if menu_row(ui, "Edit lirik…", manual_hint, false) {
+                        if menu_row(ui, "Edit lirikâ€¦", manual_hint, false) {
                             self.open_editor();
                             close = true;
                         }
@@ -5317,7 +5333,7 @@ impl App {
                             close = true;
                         }
                         let (cache_n, cache_b) = lyrics::cache_stats();
-                        let cache_hint = format!("{cache_n} file · {} KB", cache_b / 1024);
+                        let cache_hint = format!("{cache_n} file Â· {} KB", cache_b / 1024);
                         let clear_armed = self
                             .clear_armed
                             .is_some_and(|t| t.elapsed() < Duration::from_secs(4));
@@ -5343,7 +5359,7 @@ impl App {
                         ) {
                             self.clear_armed = Some(Instant::now());
                         }
-                        if menu_row(ui, "Ekspor backup…", None, false) {
+                        if menu_row(ui, "Ekspor backupâ€¦", None, false) {
                             self.export_backup_dialog();
                             close = true;
                         }
@@ -5366,7 +5382,7 @@ impl App {
                                 }
                                 close = true;
                             }
-                        } else if menu_row(ui, "Impor backup…", None, false) {
+                        } else if menu_row(ui, "Impor backupâ€¦", None, false) {
                             self.arm_import_dialog();
                             close = true;
                         }
@@ -5401,6 +5417,7 @@ impl App {
                         }
                         if menu_row(ui, "Sembunyikan sampai ganti lagu", None, false) {
                             self.hidden = true;
+                            self.hide_until_change = true;
                             close = true;
                         }
                         let state = self.update.clone();
@@ -5416,8 +5433,8 @@ impl App {
                                     );
                                 }
                             }
-                            UpdateState::Downloading => menu_busy(ui, "Mengunduh update…"),
-                            UpdateState::Checking => menu_busy(ui, "Mengecek pembaruan…"),
+                            UpdateState::Downloading => menu_busy(ui, "Mengunduh updateâ€¦"),
+                            UpdateState::Checking => menu_busy(ui, "Mengecek pembaruanâ€¦"),
                             _ => {
                                 let cur = format!("v{}", update::VERSION);
                                 if menu_row(ui, "Cek pembaruan", Some((&cur, DIM)), false) {
@@ -5468,6 +5485,16 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Tombol tutup window (Alt+F4): keluar atau sembunyi ke tray sesuai config.
+        if !self.quit && ctx.input(|i| i.viewport().close_requested()) {
+            if self.cfg.close_to_tray {
+                self.hidden = true;
+                self.hide_until_change = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else {
+                self.quit = true;
+            }
+        }
         // eframe memasang WS_CAPTION lagi setelah install(); rapikan tiap frame (no-op kalau sudah bersih).
         hit::enforce_borderless();
         if self.cfg.game_mode {
@@ -5486,45 +5513,49 @@ impl eframe::App for App {
                 egui::WindowLevel::Normal
             }));
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
+        // Saat jendela modal terbuka, pintasan overlay dimatikan supaya ketikan
+        // stempel (Spasi/Backspace) tidak memicu aksi lain. Saat di tray,
+        // overlay tidak boleh merespons pintasan.
+        let modal = self.search_win.open || self.sync_win.open || self.editor.open;
+        let active = !modal && !self.hidden;
+        if active && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
             self.open_search();
         }
         // Pintasan menu. Hanya sampai saat window fokus; klik tembus tetap
         // dilepas lewat taskbar / Alt+Tab.
-        if ctx.input_mut(|i| {
-            i.modifiers.ctrl && i.modifiers.alt && i.consume_key(egui::Modifiers::CTRL, egui::Key::T)
-        }) {
+        if active
+            && ctx.input_mut(|i| {
+                i.modifiers.ctrl && i.modifiers.alt && i.consume_key(egui::Modifiers::CTRL, egui::Key::T)
+            })
+        {
             self.cfg.click_through = !self.cfg.click_through;
             hit::set_passthrough(self.cfg.click_through);
             self.cfg.save();
         }
-        // Saat jendela modal terbuka, pintasan overlay dimatikan supaya ketikan
-        // stempel (Spasi/Backspace) tidak memicu aksi lain.
-        let modal = self.search_win.open || self.sync_win.open || self.editor.open;
-        if !modal && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::K)) {
+        if active && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::K)) {
             self.cfg.karaoke = !self.cfg.karaoke;
             self.cfg.save();
         }
-        if !modal && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::R)) {
+        if active && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::R)) {
             self.set_romanize(&ctx, !self.cfg.romanize);
         }
         // C: masuk/keluar mode bersih tanpa perlu kursor ke header.
-        if !modal && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::C)) {
+        if active && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::C)) {
             self.toggle_clear();
         }
         // Geser offset lirik lagu ini 0,1 dtk: [ = lebih awal, ] = lebih telat.
-        if !modal
+        if active
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::OpenBracket))
         {
             self.bump_offset(-100);
         }
-        if !modal
+        if active
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::CloseBracket))
         {
             self.bump_offset(100);
         }
         // Ukuran font: Ctrl+= perbesar, Ctrl+- perkecil.
-        if !modal {
+        if active {
             let zoom_in = ctx.input(|i| {
                 i.modifiers.ctrl
                     && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals))
@@ -5541,9 +5572,11 @@ impl eframe::App for App {
         // H menampilkan lagi lirik yang disembunyikan dari menu.
         if !modal && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::H)) {
             self.hidden = false;
+            self.hide_until_change = false;
         }
         if hit::take_show() {
             self.hidden = false;
+            self.hide_until_change = false;
         }
         if hit::take_quit() {
             self.quit = true;
@@ -5570,7 +5603,7 @@ impl eframe::App for App {
                     match res {
                         Ok(Some(rel)) => {
                             self.toast = Some((
-                                format!("Versi v{} tersedia — buka menu", rel.version),
+                                format!("Versi v{} tersedia â€” buka menu", rel.version),
                                 Instant::now(),
                                 4.0,
                             ));
@@ -5671,7 +5704,7 @@ impl eframe::App for App {
         let resizing = self.resize_until.is_some_and(|t| Instant::now() < t);
         self.resizing = resizing;
         let game_hiding = self.cfg.game_mode && self.game_detected;
-        let show_chrome = !game_hiding
+        let show_chrome = !game_hiding && !self.hidden
             && (self.menu.is_some()
                 || hit::is_foreground()
                 || resizing
@@ -5847,6 +5880,8 @@ impl eframe::App for App {
             tray::remove();
             self.cfg.save();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            tray::sync(self.hidden);
         }
         ctx.request_repaint_after(Duration::from_millis(wait));
     }
@@ -5938,7 +5973,7 @@ mod tests {
     fn cancel_done_clears_busy_and_progress() {
         let mut w = SearchWin::default();
         w.busy = true;
-        w.progress = Some(("LRCLIB · q".into(), 1, 8, Instant::now()));
+        w.progress = Some(("LRCLIB Â· q".into(), 1, 8, Instant::now()));
         // Thread batal mengirim Done tanpa hasil; busy berhenti, progres hilang.
         let _ = apply_search_msg(&mut w, 7, SearchMsg::Done { seq: 7, hits: None });
         assert!(!w.busy);

@@ -38,6 +38,8 @@ pub struct Config {
     pub clear_mode: bool,
     /// Sembunyikan overlay otomatis saat game layar penuh di foreground.
     pub game_mode: bool,
+    /// Tombol tutup / Alt+F4 menyembunyikan ke tray, bukan keluar aplikasi.
+    pub close_to_tray: bool,
 }
 
 impl Default for Config {
@@ -59,6 +61,7 @@ impl Default for Config {
             source_app: None,
             clear_mode: false,
             game_mode: false,
+            close_to_tray: false,
             click_through: false,
             karaoke: false,
             word_karaoke: false,
@@ -182,6 +185,7 @@ mod tests {
         assert_eq!(back.font_size, 42.0);
         assert_eq!(back.text_color, "#FFD84A");
         assert_eq!(back.lines_shown, 2);
+        assert!(!back.close_to_tray);
         assert!(back.apps.contains(&"chrome".to_string()));
     }
 
