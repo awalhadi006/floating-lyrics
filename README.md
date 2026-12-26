@@ -154,6 +154,13 @@ kode yang disalin mentah:
   browser Chromium karya penulis yang sama (folder lokal `Ektensii`). Dari sinilah
   gagasan pencocokan lirik berbobot, editor lirik manual, progres + stop pencarian,
   dan pencarian multi-sumber diadaptasi ke versi desktop.
+- **[BitChord](https://github.com/TeamBitChord/BitChord)** — klien musik YouTube modern
+  bergaya Apple Music. Menjadi referensi tampilan dan pengalaman mendengarkan, termasuk
+  lirik per kata/karaoke dan tema dinamis.
+- **[MiniLyrics V2](https://github.com/py7hon/minilyricsv2)** — overlay lirik melayang
+  untuk Windows yang ditulis ulang dalam Rust (penghormatan untuk MiniLyrics klasik).
+  Menjadi referensi untuk overlay transparan, sinkron GSMTC, karaoke per kata,
+  transliterasi, dan pembaruan otomatis.
 - **Sumber data lirik** (diakses lewat API publik masing-masing; hak cipta lirik tetap
   milik pemiliknya): [LRCLIB](https://lrclib.net), AMLL (Apple Music-like Lyrics),
   LRCMux, QQ Music, NetEase Cloud Music, KuGou, dan YouTube Music.
