@@ -1,4 +1,5 @@
 use super::*;
+use super::ui_menu::{Icon, paint_icon};
 
 /// Hasil pencarian manual dari satu sumber, dengan skor kecocokan.
 #[derive(Clone)]
