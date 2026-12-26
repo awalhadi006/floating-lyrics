@@ -41,6 +41,13 @@ Ambil `floating-lyrics.exe` dari [**Releases**](https://github.com/awalhadi006/f
 - **Pilih sumber** — pakai sesi pemutar tertentu bila ada beberapa aplikasi musik aktif.
 - **Versi & pembaruan** — versi tampil di menu; bila ada rilis baru, menu menawarkan
   `Perbarui ke vX.Y.Z` dan aplikasi mengganti dirinya sendiri lalu restart.
+- **Game mode** — overlay otomatis sembunyi saat ada game/aplikasi layar penuh di depan.
+- **Tray & taskbar** — ikon tray untuk memulihkan overlay, klik ikon taskbar untuk
+  minimize, dan opsi tutup ke tray bukan keluar aplikasi.
+- **Backup** — ekspor/impor cache lirik, lirik manual, offset, dan config ke satu file
+  JSON; cache otomatis dibersihkan berkala (lirik manual tidak ikut).
+- **Sumber lirik lengkap** — LRCLIB, AMLL, LRCMux, QQ Music, NetEase, KuGou, dan
+  YouTube Music, di pencarian otomatis maupun jendela Cari Lagu.
 
 ## 📸 Tampilan
 
@@ -136,6 +143,22 @@ docs/          # Gambar & catatan
 - Update memerlukan internet dan menulis ke folder exe. Bila folder tidak bisa
   ditulisi, pemasangan gagal dengan pesan dan versi lama tetap berjalan;
   `config.json` tidak berubah.
+
+## Sumber inspirasi & kredit
+
+Aplikasi ini ditulis dari nol dalam Rust untuk Windows. Fitur-fiturnya terinspirasi
+dari proyek-proyek berikut — idenya dipelajari dan diimplementasikan ulang, tidak ada
+kode yang disalin mentah:
+
+- **[brave-mini-lyrics](https://github.com/awalhadi006/brave-mini-lyrics)** — ekstensi
+  browser Chromium karya penulis yang sama (folder lokal `Ektensii`). Dari sinilah
+  gagasan pencocokan lirik berbobot, editor lirik manual, progres + stop pencarian,
+  dan pencarian multi-sumber diadaptasi ke versi desktop.
+- **Sumber data lirik** (diakses lewat API publik masing-masing; hak cipta lirik tetap
+  milik pemiliknya): [LRCLIB](https://lrclib.net), AMLL (Apple Music-like Lyrics),
+  LRCMux, QQ Music, NetEase Cloud Music, KuGou, dan YouTube Music.
+- **[egui](https://github.com/emilk/egui)** — kerangka GUI yang dipakai untuk seluruh
+  tampilan aplikasi.
 
 ---
 
