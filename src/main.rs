@@ -5353,6 +5353,11 @@ impl App {
                             if !self.cfg.game_mode {
                                 self.game_detected = false;
                             }
+                            self.cfg.save();
+                            close = true;
+                        }
+                        if menu_row(
+                            ui,
                             "Tutup ke tray",
                             self.cfg.close_to_tray.then_some(("âœ“", MINT)),
                             false,
