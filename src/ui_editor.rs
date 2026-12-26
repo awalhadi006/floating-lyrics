@@ -1,4 +1,5 @@
 use super::*;
+use super::ui_search::pill;
 
 /// Jendela "Edit Lirik": sunting LRC/teks lalu simpan sebagai lirik manual.
 pub(super) struct EditorWin {

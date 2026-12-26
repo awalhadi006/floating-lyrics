@@ -1,4 +1,5 @@
 use super::*;
+use super::ui_search::pill;
 
 /// Jendela "Sinkronkan Lirik": stempel baris teks biasa mengikuti lagu.
 pub(super) struct SyncWin {
