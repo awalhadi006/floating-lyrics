@@ -923,7 +923,20 @@ enum PreviewState {
 /// Hasil remote yang liriknya perlu diambil terpisah untuk pratinjau/pemakaian.
 fn remote_needs_preview(rec: &Record) -> bool {
     rec.synced().is_none()
-        && (rec.amll_id.is_some() || rec.qq_mid.is_some() || rec.netease_id.is_some())
+        && (rec.amll_id.is_some()
+            || rec.qq_mid.is_some()
+            || rec.netease_id.is_some()
+            || rec.yt_video_id.is_some()
+            || rec.kugou_hash.is_some())
+}
+
+/// Baris pratinjau teks polos (tanpa timestamp).
+fn plain_preview_lines(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| (String::new(), l.to_string()))
+        .collect()
 }
 
 /// Pesan dari thread pencarian: progres per sumber/variasi, hasil akhir, dan
@@ -974,7 +987,14 @@ fn apply_search_msg(w: &mut SearchWin, cur_gen: u64, msg: SearchMsg) -> Option<u
             }
             let state = match lrc {
                 Some(lrc) => {
-                    let lines = lyrics::preview_lines(&lrc);
+                    let mut lines = lyrics::preview_lines(&lrc);
+                    if lines.is_empty()
+                        && w.results
+                            .get(index)
+                            .is_some_and(|h| h.rec.yt_video_id.is_some())
+                    {
+                        lines = plain_preview_lines(&lrc);
+                    }
                     if lines.is_empty() {
                         PreviewState::Unavailable
                     } else {
@@ -1001,6 +1021,19 @@ fn hit_can_apply(w: &SearchWin, index: Option<usize>) -> bool {
     let Some(h) = w.results.get(i) else { return false };
     (h.rec.usable() || h.rec.plain().is_some())
         && !matches!(w.previews.get(&i), Some(PreviewState::Unavailable))
+}
+
+/// Hasil terpilih hanya teks polos (tombol jadi "Sinkronkan").
+fn selected_plain_only(w: &SearchWin) -> bool {
+    let Some(i) = w.selected else { return false };
+    let Some(h) = w.results.get(i) else { return false };
+    if h.rec.plain_only() {
+        return true;
+    }
+    matches!(
+        w.previews.get(&i),
+        Some(PreviewState::Ready { lrc, .. }) if lyrics::parse_checked(lrc).is_none()
+    )
 }
 
 /// Urutkan skor menurun lalu buang duplikat judul+artis (case-insensitive).
@@ -1039,7 +1072,10 @@ fn search_row(ui: &mut egui::Ui, hit: &SearchHit, selected: bool) -> egui::Respo
     }
 
     let karaoke = rec.amll_id.is_some();
-    let remote = rec.qq_mid.is_some() || rec.netease_id.is_some();
+    let remote = rec.qq_mid.is_some()
+        || rec.netease_id.is_some()
+        || rec.yt_video_id.is_some()
+        || rec.kugou_hash.is_some();
     let synced = rec.synced().is_some();
     let badge_text = if karaoke {
         "Karaoke"
@@ -2138,11 +2174,13 @@ impl App {
         let queries = lyrics::parse_fields(&title, &artist);
         std::thread::spawn(move || {
             let (q_title, q_artist) = (title, artist);
-            let sources: [(&str, fn(&str) -> Option<Vec<Record>>); 4] = [
+            let sources: [(&str, fn(&str) -> Option<Vec<Record>>); 6] = [
                 ("LRCLIB", lyrics::search_records),
                 ("AMLL", lyrics::search_amll),
                 ("NetEase", lyrics::search_netease),
                 ("QQ Music", lyrics::search_qq),
+                ("YouTube Music", lyrics::search_youtube_music),
+                ("KuGou", lyrics::search_kugou),
             ];
             // Langkah = sumber Ã— variasi kueri (+1 LRCMux), dicari berurutan
             // supaya bisa melapor progres dan berhenti di antara langkah.
@@ -2234,6 +2272,16 @@ impl App {
         self.search_win.pending_apply = None;
     }
 
+    /// Pakai pratinjau remote: LRC bertimestamp disimpan sebagai manual, teks
+    /// polos dibuka di jendela sinkron.
+    fn apply_preview_lrc(&mut self, lrc: &str, source: &str) {
+        if lyrics::parse_checked(lrc).is_some() {
+            self.apply_remote_lrc(lrc, source);
+        } else {
+            self.open_sync(lrc);
+        }
+    }
+
     /// Pakai hasil pilihan: simpan ke cache lagu ini lalu tampilkan.
     fn apply_search_pick(&mut self, _ctx: &egui::Context) {
         let Some(index) = self.search_win.selected else {
@@ -2250,7 +2298,7 @@ impl App {
             match self.search_win.previews.get(&index) {
                 Some(PreviewState::Ready { lrc, .. }) => {
                     let lrc = lrc.clone();
-                    self.apply_remote_lrc(&lrc, &source);
+                    self.apply_preview_lrc(&lrc, &source);
                 }
                 Some(PreviewState::Unavailable) => {
                     self.search_win.pending_apply = None;
@@ -3224,7 +3272,7 @@ impl App {
                 } else if self.search_win.failed {
                     "Gagal menghubungi sumber lirik".to_string()
                 } else {
-                    format!("{count} hasil Â· LRCLIB + AMLL + NetEase + QQ Music + LRCMux")
+                    format!("{count} hasil · LRCLIB + AMLL + NetEase + QQ Music + LRCMux + YouTube Music + KuGou")
                 };
                 ui.painter().text(
                     egui::pos2(crow.right() - 16.0, crow.center().y),
@@ -3302,7 +3350,7 @@ impl App {
                     ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
                     if visible.is_empty() {
                         let msg = if self.search_win.busy {
-                            "Mencari di LRCLIB, AMLL, NetEase, QQ Musicâ€¦"
+                            "Mencari di LRCLIB, AMLL, NetEase, QQ Music, YouTube Music, KuGou…"
                         } else if self.search_win.failed {
                             "Tidak bisa menghubungi sumber lirik. Coba lagi."
                         } else if self.search_win.results.is_empty() {
@@ -3424,11 +3472,7 @@ impl App {
                     .as_ref()
                     .map(|k| format!("Terdeteksi dari SMTC: {} â€” {}", k.title, k.artist))
                     .unwrap_or_else(|| "Belum ada lagu terdeteksi".to_string());
-                let sel = self
-                    .search_win
-                    .selected
-                    .and_then(|i| self.search_win.results.get(i));
-                let plain_only = sel.is_some_and(|h| h.rec.plain_only());
+                let plain_only = selected_plain_only(&self.search_win);
                 let can_apply = hit_can_apply(&self.search_win, self.search_win.selected);
                 let batal = egui::Rect::from_min_size(
                     egui::pos2(foot.right() - 16.0 - 150.0 - 8.0 - 88.0, foot.center().y - 20.0),
@@ -5591,7 +5635,7 @@ impl eframe::App for App {
                     self.search_win.previews.get(&idx).cloned()
                 {
                     if let Some(hit) = self.search_win.results.get(idx).cloned() {
-                        self.apply_remote_lrc(&lrc, &hit.source);
+                        self.apply_preview_lrc(&lrc, &hit.source);
                     }
                 }
             }
@@ -5923,6 +5967,14 @@ mod tests {
         assert!(!matches_filter(&remote, LyricFilter::Synced));
         assert!(!matches_filter(&remote, LyricFilter::Plain));
         assert!(matches_filter(&remote, LyricFilter::All));
+
+        let yt = rec(r#"{"trackName":"A","ytVideoId":"vid"}"#);
+        let kg = rec(r#"{"trackName":"A","kugouHash":"hash"}"#);
+        for remote in [&yt, &kg] {
+            assert!(!matches_filter(remote, LyricFilter::Synced));
+            assert!(!matches_filter(remote, LyricFilter::Plain));
+            assert!(matches_filter(remote, LyricFilter::All));
+        }
     }
 
     #[test]
@@ -6046,6 +6098,54 @@ mod tests {
         ));
         assert!(hit_can_apply(&w, Some(0)));
         assert!(w.pending_apply.is_none());
+    }
+
+    #[test]
+    fn remote_preview_shows_plain_yt_lines_without_timestamps() {
+        let mut w = SearchWin::default();
+        w.results.push(SearchHit {
+            rec: Record { yt_video_id: Some("vid".into()), ..Record::default() },
+            source: "YouTube Music".into(),
+            score: 1.0,
+        });
+        w.selected = Some(0);
+        w.previews.insert(0, PreviewState::Loading);
+        apply_search_msg(&mut w, 1, SearchMsg::Preview {
+            seq: 1,
+            index: 0,
+            lrc: Some("Baris satu\nBaris dua".into()),
+        });
+        match w.previews.get(&0) {
+            Some(PreviewState::Ready { lines, .. }) => {
+                assert_eq!(lines, &vec![(String::new(), "Baris satu".into()), (String::new(), "Baris dua".into())]);
+            }
+            _ => panic!("harus Ready teks polos"),
+        }
+        assert!(selected_plain_only(&w));
+
+        // Non-YouTube Music tetap menolak teks tanpa timestamp.
+        w.results[0].rec = Record { netease_id: Some(1), ..Record::default() };
+        w.previews.clear();
+        w.previews.insert(0, PreviewState::Loading);
+        apply_search_msg(&mut w, 1, SearchMsg::Preview { seq: 1, index: 0, lrc: Some("tanpa waktu".into()) });
+        assert!(matches!(w.previews.get(&0), Some(PreviewState::Unavailable)));
+    }
+
+    #[test]
+    fn selected_plain_only_false_for_timed_yt_preview() {
+        let mut w = SearchWin::default();
+        w.results.push(SearchHit {
+            rec: Record { yt_video_id: Some("vid".into()), ..Record::default() },
+            source: "YouTube Music".into(),
+            score: 1.0,
+        });
+        w.selected = Some(0);
+        w.previews.insert(0, PreviewState::Ready {
+            lrc: "[00:01.00] halo".into(),
+            lines: vec![("00:01.00".into(), "halo".into())],
+        });
+        assert!(!selected_plain_only(&w));
+        assert!(hit_can_apply(&w, Some(0)));
     }
 
     #[test]
