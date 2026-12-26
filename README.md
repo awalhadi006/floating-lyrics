@@ -4,7 +4,7 @@
 
 **Lirik tersinkron yang melayang di atas semua jendela — untuk lagu YouTube yang diputar di browser Chromium.**
 
-Membaca metadata dari **SMTC Windows**, mengambil lirik dari **LRCLIB / AMLL**, lalu menampilkannya sebagai overlay transparan *always-on-top*.
+Membaca metadata dari **SMTC Windows**, mengambil lirik dari berbagai sumber daring, lalu menampilkannya sebagai overlay transparan *always-on-top*.
 
 <a href="https://github.com/awalhadi006/floating-lyrics/releases/latest">
   <img src="https://img.shields.io/github/v/release/awalhadi006/floating-lyrics?style=for-the-badge&label=unduh%20exe&color=1f6feb" alt="Unduh">
@@ -33,7 +33,7 @@ Ambil `floating-lyrics.exe` dari [**Releases**](https://github.com/awalhadi006/f
 - **Romanisasi** — Jepang → romaji, Korea → romaja, Tionghoa → pinyin. Memakai bacaan resmi provider bila tersedia.
 - **Kontrol pemutar** — putar/jeda, sebelumnya/berikutnya, maju/mundur dari footer.
 - **Offset per lagu** — geser lirik ±0,5 dtk, tersimpan per judul/artis.
-- **Pencarian lirik** — jendela cari terpisah (LRCLIB + AMLL), pratinjau bertimestamp, simpan ke cache.
+- **Pencarian lirik** — jendela cari terpisah, pratinjau bertimestamp, simpan ke cache.
 - **Editor sinkron** — stempel baris teks biasa mengikuti lagu, lalu simpan sebagai LRC.
 - **Personalisasi** — warna teks, font, jumlah baris, opasitas latar (slider), latar di belakang teks.
 - **Mode bersih** — hanya lirik, tanpa header/footer/latar.
@@ -46,8 +46,6 @@ Ambil `floating-lyrics.exe` dari [**Releases**](https://github.com/awalhadi006/f
   minimize, dan opsi tutup ke tray bukan keluar aplikasi.
 - **Backup** — ekspor/impor cache lirik, lirik manual, offset, dan config ke satu file
   JSON; cache otomatis dibersihkan berkala (lirik manual tidak ikut).
-- **Sumber lirik lengkap** — LRCLIB, AMLL, LRCMux, QQ Music, NetEase, KuGou, dan
-  YouTube Music, di pencarian otomatis maupun jendela Cari Lagu.
 
 ## 📸 Tampilan
 
@@ -161,9 +159,6 @@ kode yang disalin mentah:
   untuk Windows yang ditulis ulang dalam Rust (penghormatan untuk MiniLyrics klasik).
   Menjadi referensi untuk overlay transparan, sinkron GSMTC, karaoke per kata,
   transliterasi, dan pembaruan otomatis.
-- **Sumber data lirik** (diakses lewat API publik masing-masing; hak cipta lirik tetap
-  milik pemiliknya): [LRCLIB](https://lrclib.net), AMLL (Apple Music-like Lyrics),
-  LRCMux, QQ Music, NetEase Cloud Music, KuGou, dan YouTube Music.
 - **[egui](https://github.com/emilk/egui)** — kerangka GUI yang dipakai untuk seluruh
   tampilan aplikasi.
 
