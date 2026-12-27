@@ -33,10 +33,6 @@ impl PlayClock {
         *self = Self::new();
     }
 
-    pub fn playing(&self) -> bool {
-        self.playing
-    }
-
     pub fn reanchor(&mut self, position: Duration, staleness: Duration, playing: bool, now: Instant) {
         let stale = staleness;
         let pos_ref = if playing {

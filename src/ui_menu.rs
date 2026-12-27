@@ -364,24 +364,6 @@ pub(super) fn menu_sep(ui: &mut egui::Ui) {
     );
 }
 impl App {
-    /// Tombol 34x34 ala mockup: ikon digambar manual karena font yang dimuat
-    /// tidak punya glyph panah/titik yang bisa diandalkan.
-    pub(super) fn chrome_button(
-        ui: &mut egui::Ui,
-        icon: Icon,
-        bg: Option<Color32>,
-        fg: Color32,
-        tip: &str,
-    ) -> (bool, egui::Rect) {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::click());
-        let fill = bg.or(resp.hovered().then_some(MENU_HOVER));
-        if let Some(fill) = fill {
-            ui.painter().rect_filled(rect, 8.0, fill);
-        }
-        paint_icon(ui.painter(), rect, icon, fg);
-        (resp.on_hover_text(tip).clicked(), rect)
-    }
-
     /// Geser window sendiri, bukan lewat `ViewportCommand::StartDrag`: move loop
     /// bawaan Windows menahan window di y=0, padahal overlay harus bisa naik
     /// melewati tepi atas layar.
@@ -673,10 +655,6 @@ impl App {
         let title_w = text_w(ui, &shown_title, 13.0, true);
         self.title_shown = shown_title.clone();
         self.title_shown_w = title_w;
-        let title_rect = egui::Rect::from_min_size(
-            egui::pos2(title_x0, cy - 18.0),
-            egui::vec2(title_w + artist_w, 36.0),
-        );
         let title_resp = ui.allocate_exact_size(
             egui::vec2(title_w + artist_w, 36.0),
             egui::Sense::click_and_drag(),

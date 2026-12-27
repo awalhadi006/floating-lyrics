@@ -61,10 +61,6 @@ pub fn parse_checked(lrc: &str) -> Option<Lyrics> {
 }
 
 impl Lyrics {
-    pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
-    }
-
     /// Indeks baris yang sedang aktif pada `pos`.
     pub fn index_at(&self, pos: Duration) -> Option<usize> {
         let idx = self.lines.partition_point(|l| l.at <= pos);
@@ -448,34 +444,6 @@ pub fn parse_track(title_raw: &str, artist_raw: &str) -> (String, String) {
     (title, artist)
 }
 
-/// Pecah kueri bebas jadi variasi: "Judul - Artis" -> ["Judul Artis", "Judul", "Artis"].
-/// Tanpa " - " -> [kueri asli]. Dedup, pertahankan urutan.
-pub fn parse_query(query: &str) -> Vec<String> {
-    let q = query.trim();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    let mut raw = Vec::new();
-    if let Some((title, artist)) = q.split_once(" - ") {
-        let (title, artist) = (title.trim(), artist.trim());
-        if !title.is_empty() && !artist.is_empty() {
-            raw.push(format!("{title} {artist}"));
-            raw.push(title.to_string());
-            raw.push(artist.to_string());
-        }
-    }
-    if raw.is_empty() {
-        raw.push(q.to_string());
-    }
-    let mut out: Vec<String> = Vec::new();
-    for s in raw {
-        if !out.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
-            out.push(s);
-        }
-    }
-    out
-}
-
 /// Variasi kueri dari kolom judul dan artis yang terpisah.
 /// Keduanya terisi -> ["Judul Artis", "Judul", "Artis"]; satu terisi -> [isi].
 pub fn parse_fields(title: &str, artist: &str) -> Vec<String> {
@@ -792,20 +760,6 @@ pub fn pick_best(records: &[Record], key: &TrackKey) -> Option<Record> {
             }
         })
         .map(|(_, r)| r.clone())
-}
-
-/// Urutkan hasil cari manual berdasar skor menurun. Query "Judul - Artis"
-/// dipecah jadi judul/artis; tanpa pemisah seluruhnya dianggap judul.
-pub fn rank_records(records: &mut [Record], query: &str, duration_s: Option<u64>) {
-    let (title, artist) = match query.split_once(" - ") {
-        Some((t, a)) => (t.trim(), a.trim()),
-        None => (query.trim(), ""),
-    };
-    records.sort_by(|a, b| {
-        score(b, title, artist, None, duration_s)
-            .total_cmp(&score(a, title, artist, None, duration_s))
-            .then_with(|| a.track_name.cmp(&b.track_name))
-    });
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2454,22 +2408,6 @@ mod tests {
     }
 
     #[test]
-    fn ranks_title_matches_before_artist_then_duration() {
-        let mut list: Vec<Record> = serde_json::from_str(
-            r#"[
-             {"trackName":"The Cure","artistName":"Olivia Rodrigo","duration":400,"syncedLyrics":"[00:01.00] a"},
-             {"trackName":"deja vu","artistName":"Olivia Rodrigo","duration":200,"syncedLyrics":"[00:01.00] b"},
-             {"trackName":"The Cure","artistName":"Olivia Rodrigo","duration":205,"syncedLyrics":"[00:01.00] c"}
-            ]"#,
-        )
-        .unwrap();
-        rank_records(&mut list, "the cure", Some(200));
-        assert_eq!(list[0].duration, 205.0);
-        assert_eq!(list[1].duration, 400.0);
-        assert_eq!(list[2].track_name, "deja vu");
-    }
-
-    #[test]
     fn strips_topic_from_smtc_artist() {
         assert_eq!(clean_artist("Goliath - Topic"), Some("Goliath".into()));
         assert_eq!(clean_artist("Goliath"), Some("Goliath".into()));
@@ -2555,19 +2493,6 @@ mod tests {
             score(&a, &k.title, &k.artist, k.series.as_deref(), k.duration_s)
                 > score(&b, &k.title, &k.artist, k.series.as_deref(), k.duration_s)
         );
-    }
-
-    #[test]
-    fn hasil_synced_mengalahkan_non_synced() {
-        let mut list: Vec<Record> = serde_json::from_str(
-            r#"[
-             {"trackName":"Butterfly","artistName":"Kouji Wada","duration":180,"syncedLyrics":null},
-             {"trackName":"Butterfly","artistName":"Kouji Wada","duration":180,"syncedLyrics":"[00:01.00] a"}
-             ]"#,
-        )
-        .unwrap();
-        rank_records(&mut list, "Butterfly - Kouji Wada", Some(180));
-        assert!(list[0].synced().is_some());
     }
 
     #[test]
@@ -2799,25 +2724,6 @@ mod tests {
         let lyric = r#"{"lrc":{"lyric":"[00:01.000] hi"}}"#;
         assert_eq!(netease_lrc(lyric).as_deref(), Some("[00:01.000] hi"));
         assert_eq!(netease_lrc(r#"{"lrc":{"lyric":""}}"#), None);
-    }
-
-    #[test]
-    fn parse_query_memecah_judul_artis() {
-        assert_eq!(
-            parse_query("Judul - Artis"),
-            vec!["Judul Artis", "Judul", "Artis"]
-        );
-        assert_eq!(parse_query("Judul"), vec!["Judul"]);
-        assert_eq!(
-            parse_query("a - b - c"),
-            vec!["a b - c", "a", "b - c"]
-        );
-        assert_eq!(
-            parse_query("  Judul - Artis  "),
-            vec!["Judul Artis", "Judul", "Artis"]
-        );
-        assert_eq!(parse_query("Sama - Sama"), vec!["Sama Sama", "Sama"]);
-        assert!(parse_query("   ").is_empty());
     }
 
     #[test]

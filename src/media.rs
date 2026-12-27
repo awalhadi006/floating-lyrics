@@ -21,7 +21,6 @@ pub struct Snapshot {
     pub position: Duration,
     pub staleness: Duration,
     pub playing: bool,
-    pub app_id: String,
     /// Byte gambar sampul album (JPEG/PNG), di-share antar-snapshot; hanya
     /// berubah saat lagu berganti. `None` bila sesi tidak menyediakan.
     pub thumbnail: Option<Arc<Vec<u8>>>,
@@ -277,7 +276,6 @@ fn read_snapshot(
         position,
         staleness,
         playing,
-        app_id,
         thumbnail: cache.thumb.clone(),
     }
 }

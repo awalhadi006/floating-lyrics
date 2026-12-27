@@ -38,7 +38,6 @@ use ui_search::{LyricFilter, PreviewState, SearchHit, SearchMsg, SearchWin, appl
 #[allow(unused_imports)]
 use ui_overlay::{SLOTS, WrapCache, active_word_wipe, has_word_timing, join_lines, wrap_breaks};
 
-const HOVER_BG: f32 = 0.96;
 const HEADER_H: f32 = 56.0;
 /// Tinggi strip Mode Bilah: satu baris lirik + napas atas/bawah.
 const BAR_H: f32 = 96.0;
