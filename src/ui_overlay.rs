@@ -547,9 +547,12 @@ impl App {
         };
 
         // Hierarki ukuran berdasarkan jarak dari baris aktif.
-        let karaoke = self.cfg.karaoke;
-        // Karaoke: hanya baris sekarang dan baris berikutnya.
-        let slots: Vec<usize> = if karaoke {
+        // Bilah: satu slot aktif saja, tanpa baris berikutnya.
+        let karaoke = self.cfg.karaoke || self.cfg.bar_mode;
+        let slots: Vec<usize> = if self.cfg.bar_mode {
+            vec![CENTER]
+        } else if karaoke {
+            // Karaoke: hanya baris sekarang dan baris berikutnya.
             vec![CENTER, CENTER + 1]
         } else {
             let side = self.cfg.lines_shown.clamp(1, 3) as usize;
@@ -571,6 +574,13 @@ impl App {
             // window diperlebar/dikecilin. Teks yang terlalu panjang dibungkus
             // jadi beberapa baris sebagai gantinya.
             sizes[k] = self.cfg.font_size * slot_scale(k.abs_diff(CENTER));
+            // Bilah tinggi tetap: baris aktif dikecilkan sampai muat satu
+            // baris, bukan dibungkus ke baris kedua yang terpotong.
+            if self.cfg.bar_mode && k == CENTER && !self.shown_disp[k].is_empty() {
+                let font = FontId::new(sizes[k], egui::FontFamily::Name(BOLD.into()));
+                let w = measure_w(ui.ctx(), &self.shown_disp[k], font);
+                sizes[k] = bar_font_size(sizes[k], w, max_w);
+            }
             if !self.shown[k].is_empty() {
                 self.wrap[k].update(
                     ui.ctx(),
@@ -601,13 +611,21 @@ impl App {
         // Posisi lirik tidak bergantung pada chrome: header/footer selalu
         // dicadangkan, supaya teks tidak bergeser turun saat latar panel
         // memudar (chrome = 0) dan tidak mepet garis footer saat aktif.
-        let area_top = rect.top() + HEADER_H;
-        let area_bottom = rect.bottom() - FOOTER_H;
+        // Bilah mengabaikan cadangan header/footer (chrome tidak digambar).
+        let (area_top, area_bottom) = if self.cfg.bar_mode {
+            (rect.top(), rect.bottom())
+        } else {
+            (rect.top() + HEADER_H, rect.bottom() - FOOTER_H)
+        };
         let mut y = (area_top + area_bottom) * 0.5 - total * 0.5 + self.scroll_y;
-        let lyrics_clip = egui::Rect::from_min_max(
-            egui::pos2(rect.left(), rect.top() + HEADER_H * chrome),
-            egui::pos2(rect.right(), rect.bottom() - FOOTER_H * chrome),
-        );
+        let lyrics_clip = if self.cfg.bar_mode {
+            rect
+        } else {
+            egui::Rect::from_min_max(
+                egui::pos2(rect.left(), rect.top() + HEADER_H * chrome),
+                egui::pos2(rect.right(), rect.bottom() - FOOTER_H * chrome),
+            )
+        };
 
         ui.scope(|ui| {
         ui.set_clip_rect(lyrics_clip);

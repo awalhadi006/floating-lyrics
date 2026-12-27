@@ -40,6 +40,8 @@ use ui_overlay::{SLOTS, WrapCache, active_word_wipe, has_word_timing, join_lines
 
 const HOVER_BG: f32 = 0.96;
 const HEADER_H: f32 = 56.0;
+/// Tinggi strip Mode Bilah: satu baris lirik + napas atas/bawah.
+const BAR_H: f32 = 96.0;
 /// Lebar minimum window: cukup untuk header penuh + judul; tinggi bebas.
 const MIN_W: f32 = 540.0;
 /// Footer dua baris: progres + waktu, lalu satu baris mode/toggle + transport
@@ -97,7 +99,7 @@ fn main() -> eframe::Result {
     // Tata letak baru (header + 5 baris + footer) butuh ruang; jendela lama
     // 720x150 dari config sebelumnya tidak bisa memuatnya.
     // Ruang untuk header + baris mode + footer.
-    if cfg.height < 390.0 {
+    if cfg.height < 390.0 && !cfg.bar_mode {
         cfg.height = 420.0;
     }
     if cfg.width < MIN_W {
@@ -394,6 +396,27 @@ fn today_ymd() -> String {
     ymd_from_unix(secs)
 }
 
+/// Geometri strip Mode Bilah untuk desktop virtual `(x, y, w, h)` dalam poin:
+/// lebar 80% (dijepit 320..1600), tinggi [`BAR_H`], bawah-tengah dengan jarak
+/// 56 pt dari tepi bawah (kira-kira di atas taskbar).
+fn bar_geometry(vs: (f32, f32, f32, f32)) -> (egui::Pos2, egui::Vec2) {
+    let (vx, vy, vw, vh) = vs;
+    let w = (vw * 0.8).clamp(320.0, 1600.0).min((vw - 16.0).max(280.0));
+    let x = vx + ((vw - w) * 0.5).max(0.0);
+    let y = (vy + vh - BAR_H - 56.0).max(vy + 8.0);
+    (egui::pos2(x, y), egui::vec2(w, BAR_H))
+}
+
+/// Ukuran font bilah disusutkan proporsional supaya teks muat satu baris;
+/// tidak pernah di atas `start`, tidak pernah di bawah 11.
+fn bar_font_size(start: f32, measured_w: f32, max_w: f32) -> f32 {
+    if measured_w <= max_w || measured_w <= 0.0 {
+        start
+    } else {
+        (start * max_w / measured_w).clamp(11.0, start)
+    }
+}
+
 /// Path `.lrc` pertama dari daftar file yang dijatuhkan (abaikan ekstensi lain).
 fn first_lrc_path(paths: &[std::path::PathBuf]) -> Option<&std::path::Path> {
     paths.iter().find(|p| {
@@ -576,6 +599,8 @@ struct App {
     last_game_check: Instant,
     /// (rect baris lirik yang dirender, at_ms baris itu), diisi ulang tiap frame.
     lyric_hit: Vec<(egui::Rect, i64)>,
+    /// Geometri window sebelum Mode Bilah aktif, untuk dikembalikan saat mati.
+    pre_bar_geo: Option<(egui::Pos2, egui::Vec2)>,
 }
 
 
@@ -688,6 +713,7 @@ impl App {
             game_detected: false,
             last_game_check: Instant::now(),
             lyric_hit: Vec::new(),
+            pre_bar_geo: None,
             forced: match std::env::var("FL_FORCE_LOOKUP").as_deref() {
                 Ok("loading") => Some(PanelState::Loading),
                 Ok("missing") => Some(PanelState::Missing),
@@ -1069,6 +1095,42 @@ impl App {
         self.cfg.save();
     }
 
+    /// Aktifkan/matikan Mode Bilah: strip satu baris di tepi bawah desktop
+    /// virtual. Geometri sebelum aktif disimpan untuk dikembalikan.
+    fn set_bar_mode(&mut self, ctx: &egui::Context, on: bool) {
+        if self.cfg.bar_mode == on {
+            return;
+        }
+        self.cfg.bar_mode = on;
+        self.cfg.save();
+        if on {
+            self.pre_bar_geo = Some((
+                egui::pos2(self.cfg.pos.0, self.cfg.pos.1),
+                egui::vec2(self.cfg.width, self.cfg.height),
+            ));
+            let ppp = ctx.pixels_per_point();
+            let (vx, vy, vw, vh) = hit::virtual_screen();
+            let vs = (
+                vx as f32 / ppp,
+                vy as f32 / ppp,
+                vw as f32 / ppp,
+                vh as f32 / ppp,
+            );
+            let (pos, size) = bar_geometry(vs);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+        } else {
+            let (pos, size) = self
+                .pre_bar_geo
+                .take()
+                .unwrap_or((egui::pos2(200.0, 200.0), egui::vec2(720.0, 420.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+        }
+        // Tinggi bilah jangan di-auto-fit balik oleh kunci mode/font.
+        self.fit_key = None;
+    }
+
 
 
 }
@@ -1142,6 +1204,11 @@ impl eframe::App for App {
         // C: masuk/keluar mode bersih tanpa perlu kursor ke header.
         if active && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::C)) {
             self.toggle_clear();
+        }
+        // B: Mode Bilah (satu-satunya jalan keluar saat strip tanpa chrome).
+        if active && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::B)) {
+            let on = !self.cfg.bar_mode;
+            self.set_bar_mode(&ctx, on);
         }
         // Geser offset lirik lagu ini 0,1 dtk: [ = lebih awal, ] = lebih telat.
         if active
@@ -1293,7 +1360,7 @@ impl eframe::App for App {
             self.cfg.lines_shown,
             self.cfg.font_size as i32,
         ));
-        if self.fit_key != fit_key && self.current.is_some() {
+        if self.fit_key != fit_key && self.current.is_some() && !self.cfg.bar_mode {
             self.fit_key = fit_key;
             let rows = if self.cfg.karaoke {
                 2.0
@@ -1444,11 +1511,15 @@ impl eframe::App for App {
             if idle_fade > 0.01 {
                 self.lyrics_ui(ui, panel_rect, chrome, idle_fade);
             }
-            ui.scope(|ui| {
-                ui.set_clip_rect(panel_rect);
-                ui.set_opacity(chrome);
-                self.chrome_ui(ui, &ctx, panel_rect);
-            });
+            // Mode Bilah tidak punya header/footer: strip selalu satu baris,
+            // kontrol lewat menu klik-kanan / pintasan.
+            if !self.cfg.bar_mode {
+                ui.scope(|ui| {
+                    ui.set_clip_rect(panel_rect);
+                    ui.set_opacity(chrome);
+                    self.chrome_ui(ui, &ctx, panel_rect);
+                });
+            }
             self.context_menu(&ctx);
         }
         self.search_window(&ctx);
@@ -1778,6 +1849,24 @@ mod tests {
         let mid = panel_scale(242.0);
         assert!(mid < 0.9 && mid > 0.7);
         assert!(panel_scale(120.0) >= 0.72);
+    }
+
+    #[test]
+    fn bar_geometry_anchors_bottom_center_of_virtual_screen() {
+        let (pos, size) = bar_geometry((0.0, 0.0, 1920.0, 1080.0));
+        assert_eq!(size, egui::vec2(1536.0, BAR_H));
+        assert_eq!(pos, egui::pos2(192.0, 1080.0 - BAR_H - 56.0));
+        // Monitor kedua di kiri layar utama ikut dihormati.
+        let (pos2, _) = bar_geometry((-1920.0, 0.0, 1920.0, 1080.0));
+        assert_eq!(pos2.x, -1728.0);
+    }
+
+    #[test]
+    fn bar_font_size_shrinks_to_fit_with_floor() {
+        assert_eq!(bar_font_size(42.0, 100.0, 420.0), 42.0);
+        assert_eq!(bar_font_size(42.0, 840.0, 420.0), 21.0);
+        assert_eq!(bar_font_size(42.0, 100_000.0, 420.0), 11.0);
+        assert_eq!(bar_font_size(42.0, 0.0, 420.0), 42.0);
     }
 
     #[test]

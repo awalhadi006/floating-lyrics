@@ -1242,6 +1242,16 @@ impl App {
                             self.cfg.save();
                             close = true;
                         }
+                        let bar_hint = if self.cfg.bar_mode {
+                            ("âœ“", MINT)
+                        } else {
+                            ("B", DIM)
+                        };
+                        if menu_row(ui, "Mode bilah", Some(bar_hint), false) {
+                            let on = !self.cfg.bar_mode;
+                            self.set_bar_mode(ctx, on);
+                            close = true;
+                        }
                         menu_sep(ui);
 
                         if menu_row(ui, "Perbesar font", Some(("Ctrl+=", DIM)), false) {

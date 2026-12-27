@@ -18,6 +18,8 @@ pub struct Config {
     pub click_through: bool,
     /// Mode karaoke: hanya baris aktif yang tampil, di tengah.
     pub karaoke: bool,
+    /// Mode bilah: strip satu baris aktif nempel tepi bawah layar.
+    pub bar_mode: bool,
     /// Sorotan kata-per-kata (bila lirik mendukung TTML/KPOE).
     pub word_karaoke: bool,
     /// Tampilkan romanisasi baris aktif (romaji/romaja/pinyin).
@@ -64,6 +66,7 @@ impl Default for Config {
             close_to_tray: false,
             click_through: false,
             karaoke: false,
+            bar_mode: false,
             word_karaoke: false,
             romanize: false,
             topmost: true,

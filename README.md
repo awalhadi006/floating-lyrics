@@ -37,7 +37,9 @@ Ambil `floating-lyrics.exe` dari [**Releases**](https://github.com/awalhadi006/f
 - **Editor sinkron** — stempel baris teks biasa mengikuti lagu, lalu simpan sebagai LRC.
 - **Personalisasi** — warna teks, font, jumlah baris, opasitas latar (slider), latar di belakang teks.
 - **Mode bersih** — hanya lirik, tanpa header/footer/latar.
+- **Mode bilah** — strip satu baris lirik di tepi bawah layar (`B`); klik-kanan untuk keluar.
 - **Klik tembus** — body lirik meneruskan klik ke aplikasi di bawahnya.
+- **Drag-and-drop `.lrc`** — jatuhkan file `.lrc` ke overlay untuk dipakai lagu yang sedang diputar.
 - **Pilih sumber** — pakai sesi pemutar tertentu bila ada beberapa aplikasi musik aktif.
 - **Versi & pembaruan** — versi tampil di menu; bila ada rilis baru, menu menawarkan
   `Perbarui ke vX.Y.Z` dan aplikasi mengganti dirinya sendiri lalu restart.
@@ -103,6 +105,7 @@ Binary: `target\release\floating-lyrics.exe`.
 | `R` | Toggle romanisasi |
 | `K` | Toggle mode karaoke |
 | `C` | Toggle mode bersih |
+| `B` | Toggle mode bilah |
 | `Ctrl+=` / `Ctrl+-` | Perbesar / perkecil font |
 | `[` / `]` | Geser offset 0,1 dtk |
 | `Esc` | Tutup menu / sembunyikan |
