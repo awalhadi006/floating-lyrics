@@ -435,12 +435,32 @@ impl App {
         let cy = rect.center().y;
         let icon_sz = 18.0;
 
-        // Ikon not musik (mint).
-        let icon_r = egui::Rect::from_center_size(
-            egui::pos2(left + icon_sz * 0.5, cy),
-            egui::vec2(icon_sz, icon_sz),
-        );
-        paint_icon(&painter, icon_r, Icon::MusicNote, MINT);
+        // Sampul album bila sesi menyediakan; tanpa sampul ikon not (mint).
+        let thumb_sz = 36.0;
+        let leading_w = if self.cover_tex.is_some() {
+            thumb_sz
+        } else {
+            icon_sz
+        };
+        if let Some(tex) = &self.cover_tex {
+            let r = egui::Rect::from_center_size(
+                egui::pos2(left + thumb_sz * 0.5, cy),
+                egui::vec2(thumb_sz, thumb_sz),
+            );
+            painter.image(
+                tex.id(),
+                r,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            painter.rect_stroke(r, 8.0, egui::Stroke::new(1.0, PANEL_LINE), egui::StrokeKind::Inside);
+        } else {
+            let icon_r = egui::Rect::from_center_size(
+                egui::pos2(left + icon_sz * 0.5, cy),
+                egui::vec2(icon_sz, icon_sz),
+            );
+            paint_icon(&painter, icon_r, Icon::MusicNote, MINT);
+        }
 
         // Tombol kanan: pin, cari, menu, minimize, maximize, close (36 x 36,
         // radius 10, gap 4), diposisi dari kanan ke kiri.
@@ -603,7 +623,7 @@ impl App {
         }
 
         // Judul Â· artis (disusut dengan ellipsis), lalu sumber lirik di kanan.
-        let title_x0 = left + icon_sz + 8.0;
+        let title_x0 = left + leading_w + 8.0;
         let loaded = self.lyrics.load();
         let status = match &**loaded {
             Lookup::Found(l) => {
@@ -758,7 +778,7 @@ impl App {
         painter.rect_filled(
             egui::Rect::from_min_size(track.min, egui::vec2(track.width() * frac, 4.0)),
             2.0,
-            MINT,
+            self.cover_accent_color().unwrap_or(MINT),
         );
 
         // Baris kedua: mode/toggle di kiri, offset di kanan.
@@ -1299,6 +1319,16 @@ impl App {
                         let sub = self.menu_sub;
                         let hex = self.cfg.text_color.trim_start_matches('#').to_string();
                         let hex_color = config::parse_hex(&self.cfg.text_color).unwrap_or(MINT);
+                        let cover_hint = if self.cfg.cover_accent {
+                            ("âœ“", MINT)
+                        } else {
+                            ("—", DIM)
+                        };
+                        if menu_row(ui, "Warna aksen dari sampul", Some(cover_hint), false) {
+                            self.cfg.cover_accent = !self.cfg.cover_accent;
+                            self.cfg.save();
+                            close = true;
+                        }
                         if menu_row(ui, "Warna teks", Some((&hex, hex_color)), false) {
                             self.menu_sub = if sub == Some(MenuSub::Color) {
                                 None

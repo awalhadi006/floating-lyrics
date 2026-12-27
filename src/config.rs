@@ -20,6 +20,8 @@ pub struct Config {
     pub karaoke: bool,
     /// Mode bilah: strip satu baris aktif nempel tepi bawah layar.
     pub bar_mode: bool,
+    /// Pakai warna dominan sampul album sebagai aksen (progres + baris aktif).
+    pub cover_accent: bool,
     /// Sorotan kata-per-kata (bila lirik mendukung TTML/KPOE).
     pub word_karaoke: bool,
     /// Tampilkan romanisasi baris aktif (romaji/romaja/pinyin).
@@ -67,6 +69,7 @@ impl Default for Config {
             click_through: false,
             karaoke: false,
             bar_mode: false,
+            cover_accent: true,
             word_karaoke: false,
             romanize: false,
             topmost: true,

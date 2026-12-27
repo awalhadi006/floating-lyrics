@@ -22,6 +22,9 @@ pub struct Snapshot {
     pub staleness: Duration,
     pub playing: bool,
     pub app_id: String,
+    /// Byte gambar sampul album (JPEG/PNG), di-share antar-snapshot; hanya
+    /// berubah saat lagu berganti. `None` bila sesi tidak menyediakan.
+    pub thumbnail: Option<Arc<Vec<u8>>>,
 }
 
 impl Snapshot {
@@ -176,6 +179,28 @@ struct Props {
     artist: String,
     album: String,
     app_id: String,
+    thumb: Option<Arc<Vec<u8>>>,
+    thumb_key: String,
+}
+
+/// Baca seluruh byte thumbnail sampul dari properti media sesi.
+/// Shortcut: kegagalan apa pun berarti tanpa sampul (ikon not tetap tampil).
+fn read_thumbnail(
+    p: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+) -> Option<Arc<Vec<u8>>> {
+    use windows::Storage::Streams::{DataReader, IInputStream, IRandomAccessStream};
+    use windows::core::Interface;
+    let stream = p.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
+    let size = stream.cast::<IRandomAccessStream>().ok()?.Size().ok()?;
+    if size == 0 || size > 10 * 1024 * 1024 {
+        return None;
+    }
+    let input: IInputStream = stream.cast().ok()?;
+    let reader = DataReader::CreateDataReader(&input).ok()?;
+    reader.LoadAsync(size as u32).ok()?.join().ok()?;
+    let mut buf = vec![0u8; size as usize];
+    reader.ReadBytes(&mut buf).ok()?;
+    Some(Arc::new(buf))
 }
 
 fn read_snapshot(
@@ -201,6 +226,16 @@ fn read_snapshot(
             cache.artist = hstr(p.Artist());
             cache.album = hstr(p.AlbumTitle());
             cache.app_id = app_id.clone();
+            // Sampul hanya dibaca ulang saat lagu (atau sesinya) berganti;
+            // stream thumbnail membuka koneksi baru tiap dibaca.
+            let thumb_key = format!(
+                "{}|{}|{}|{}",
+                cache.app_id, cache.title, cache.artist, cache.album
+            );
+            if thumb_key != cache.thumb_key {
+                cache.thumb_key = thumb_key;
+                cache.thumb = read_thumbnail(&p);
+            }
         }
     }
     let (title, artist, album) = (
@@ -243,6 +278,7 @@ fn read_snapshot(
         staleness,
         playing,
         app_id,
+        thumbnail: cache.thumb.clone(),
     }
 }
 

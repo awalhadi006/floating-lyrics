@@ -1044,6 +1044,7 @@ dependencies = [
  "arc-swap",
  "eframe",
  "egui",
+ "image",
  "kakasi",
  "pinyin",
  "raw-window-handle",
@@ -1387,6 +1388,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

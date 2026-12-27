@@ -425,6 +425,66 @@ fn first_lrc_path(paths: &[std::path::PathBuf]) -> Option<&std::path::Path> {
     }).map(|p| p.as_path())
 }
 
+/// Decode bytes sampul (JPEG/PNG dari SMTC) jadi gambar egui maks 128px.
+fn decode_cover(bytes: &[u8]) -> Option<egui::ColorImage> {
+    use std::io::Cursor;
+    let img = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
+    // thumbnail() memperbesar gambar kecil; kecilkan hanya bila perlu.
+    let img = if img.width() > 128 || img.height() > 128 {
+        img.thumbnail(128, 128).to_rgba8()
+    } else {
+        img.to_rgba8()
+    };
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [w, h],
+        img.as_raw(),
+    ))
+}
+
+/// Warna dominan dari piksel RGBA: bucket 4-bit terbanyak dirata-rata, lalu
+/// channel terbesar dinaikkan ke 170 bila terlalu gelap supaya terbaca di
+/// panel gelap. `None` bila semua transparan/kosong.
+fn dominant_color(rgba: &[u8], w: usize, h: usize) -> Option<Color32> {
+    if w == 0 || h == 0 || rgba.len() < w.saturating_mul(h).saturating_mul(4) {
+        return None;
+    }
+    let mut counts = [0u32; 4096];
+    let mut sums = [[0u64; 3]; 4096];
+    for px in rgba.chunks_exact(4).take(w * h) {
+        let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+        if a < 128 {
+            continue;
+        }
+        let key = ((r >> 4) as usize) * 256 + ((g >> 4) as usize) * 16 + (b >> 4) as usize;
+        counts[key] += 1;
+        sums[key][0] += r as u64;
+        sums[key][1] += g as u64;
+        sums[key][2] += b as u64;
+    }
+    let best = (0..4096).max_by_key(|&k| counts[k])?;
+    let n = counts[best];
+    if n == 0 {
+        return None;
+    }
+    let mut avg: [u64; 3] = sums[best].map(|s| s / n as u64);
+    let maxc = *avg.iter().max().unwrap();
+    if maxc > 0 && maxc < 170 {
+        for v in &mut avg {
+            *v = (*v * 170 / maxc).min(255);
+        }
+    }
+    Some(Color32::from_rgb(
+        avg[0] as u8,
+        avg[1] as u8,
+        avg[2] as u8,
+    ))
+}
+
 /// File .lrc kadang UTF-16 (BOM) atau UTF-8 (dengan/tanpa BOM).
 fn decode_lrc(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
@@ -601,6 +661,11 @@ struct App {
     lyric_hit: Vec<(egui::Rect, i64)>,
     /// Geometri window sebelum Mode Bilah aktif, untuk dikembalikan saat mati.
     pre_bar_geo: Option<(egui::Pos2, egui::Vec2)>,
+    /// Tekstur sampul album (header) + sumber Arc-nya untuk deteksi ganti lagu.
+    cover_tex: Option<egui::TextureHandle>,
+    cover_src: Option<Arc<Vec<u8>>>,
+    /// Warna dominan sampul, dipakai sebagai aksen bila diaktifkan.
+    cover_color: Option<Color32>,
 }
 
 
@@ -715,6 +780,9 @@ impl App {
             last_game_check: Instant::now(),
             lyric_hit: Vec::new(),
             pre_bar_geo: None,
+            cover_tex: None,
+            cover_src: None,
+            cover_color: None,
             forced: match std::env::var("FL_FORCE_LOOKUP").as_deref() {
                 Ok("loading") => Some(PanelState::Loading),
                 Ok("missing") => Some(PanelState::Missing),
@@ -724,7 +792,46 @@ impl App {
         }
     }
 
+    /// Warna aksen dari sampul bila aktif dan sampul punya warna; selain
+    /// itu pemanggil memakai fallback-nya sendiri (mint / warna teks).
+    fn cover_accent_color(&self) -> Option<Color32> {
+        if self.cfg.cover_accent {
+            self.cover_color
+        } else {
+            None
+        }
+    }
+
+    /// Decode ulang sampul hanya saat Arc byte-nya berganti (ganti lagu).
+    fn sync_cover(&mut self, ctx: &egui::Context, thumb: &Option<Arc<Vec<u8>>>) {
+        let same = match (&self.cover_src, thumb) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.cover_src = thumb.clone();
+        match thumb.as_deref().and_then(|b| decode_cover(b)) {
+            Some(img) => {
+                let (w, h) = (img.resolution()[0], img.resolution()[1]);
+                let mut rgba = Vec::with_capacity(w * h * 4);
+                for p in img.pixels() {
+                    rgba.extend_from_slice(&[p.r(), p.g(), p.b(), p.a()]);
+                }
+                self.cover_color = dominant_color(&rgba, w, h);
+                self.cover_tex = Some(ctx.load_texture("cover", img, egui::TextureOptions::default()));
+            }
+            None => {
+                self.cover_tex = None;
+                self.cover_color = None;
+            }
+        }
+    }
+
     fn on_snapshot(&mut self, ctx: &egui::Context, s: Snapshot) {
+        self.sync_cover(ctx, &s.thumbnail);
         let key = if s.has_track() {
             let (title, artist, series) = parse_track_full(&s.title, &s.artist);
             Some(TrackKey {
@@ -1850,6 +1957,43 @@ mod tests {
         let mid = panel_scale(242.0);
         assert!(mid < 0.9 && mid > 0.7);
         assert!(panel_scale(120.0) >= 0.72);
+    }
+
+    #[test]
+    fn decode_cover_reads_png_bytes() {
+        use image::ImageEncoder;
+        let rgba = [255u8, 0, 0, 255].repeat(4);
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&rgba, 2, 2, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let img = decode_cover(&png).expect("png harus ter-decode");
+        assert_eq!(img.resolution(), [2, 2]);
+        assert_eq!(img.pixels(), &[Color32::RED; 4][..]);
+        assert!(decode_cover(b"bukan gambar").is_none());
+    }
+
+    #[test]
+    fn dominant_color_picks_majority_and_brightens_dark() {
+        let solid =
+            |r: u8, g: u8, b: u8, n: usize| [(r, g, b, 255u8)].repeat(n);
+        let flat = |px: &[(u8, u8, u8, u8)]| -> Vec<u8> {
+            px.iter().flat_map(|p| [p.0, p.1, p.2, p.3]).collect()
+        };
+        // Mayoritas biru tua: hasil tetap biru, tapi channel max dinaikkan.
+        let px = flat(&solid(20, 20, 80, 16));
+        let c = dominant_color(&px, 4, 4).unwrap();
+        assert_eq!(c.b(), 170);
+        assert_eq!(c.r(), c.g());
+        assert!(c.r() < 60);
+        // Mayoritas merah menang atas minoritas biru.
+        let mut mixed = solid(220, 10, 10, 12);
+        mixed.extend(solid(10, 10, 220, 4));
+        let c = dominant_color(&flat(&mixed), 4, 4).unwrap();
+        assert!(c.r() > 150 && c.b() < 80);
+        // Transparan semua / kosong: tidak ada warna.
+        assert_eq!(dominant_color(&[0u8; 16], 2, 2), None);
+        assert_eq!(dominant_color(&[], 0, 0), None);
     }
 
     #[test]

@@ -401,7 +401,7 @@ impl App {
             return;
         }
         let op = (self.cfg.opacity * fade).clamp(0.0, 1.0);
-        let accent = self.cfg.color();
+        let accent = self.cover_accent_color().unwrap_or_else(|| self.cfg.color());
         let tint = |c: Color32, f: f32| {
             Color32::from_rgba_unmultiplied(
                 c.r(),
