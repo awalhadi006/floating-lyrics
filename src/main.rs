@@ -113,6 +113,7 @@ fn main() -> eframe::Result {
             .with_transparent(true)
             .with_always_on_top()
             .with_active(false)
+            .with_drag_and_drop(true)
             .with_inner_size([cfg.width, cfg.height])
             .with_position([cfg.pos.0, cfg.pos.1])
             .with_min_inner_size([MIN_W, 1.0])
@@ -391,6 +392,14 @@ fn today_ymd() -> String {
         .unwrap_or_default()
         .as_secs();
     ymd_from_unix(secs)
+}
+
+/// Path `.lrc` pertama dari daftar file yang dijatuhkan (abaikan ekstensi lain).
+fn first_lrc_path(paths: &[std::path::PathBuf]) -> Option<&std::path::Path> {
+    paths.iter().find(|p| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lrc"))
+    }).map(|p| p.as_path())
 }
 
 /// File .lrc kadang UTF-16 (BOM) atau UTF-8 (dengan/tanpa BOM).
@@ -1023,6 +1032,9 @@ impl App {
         if let Some(key) = &self.current {
             lyrics::save_manual(key, &text, "File .lrc");
         }
+        // Batalkan fetch yang masih berjalan supaya hasilnya tidak menimpa
+        // lirik file ini belakangan.
+        self.lookup_gen.fetch_add(1, Ordering::Relaxed);
         self.lyrics.store(Arc::new(Lookup::Found(lines)));
         self.manual = true;
         Ok(())
@@ -1168,6 +1180,38 @@ impl eframe::App for App {
         }
         if hit::take_quit() {
             self.quit = true;
+        }
+        // File .lrc yang dijatuhkan ke overlay dipakai untuk lagu aktif.
+        let hovered_paths: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .hovered_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        let drop_hover = !modal && first_lrc_path(&hovered_paths).is_some();
+        if active {
+            let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .collect()
+            });
+            if let Some(path) = first_lrc_path(&dropped).map(|p| p.to_path_buf()) {
+                self.toast = Some(if self.current.is_none() {
+                    (
+                        "Putar lagu dulu, lalu jatuhkan file .lrc.".into(),
+                        Instant::now(),
+                        3.5,
+                    )
+                } else {
+                    match self.load_lrc_file(&path) {
+                        Ok(()) => ("Lirik dari file .lrc dipakai".into(), Instant::now(), 3.0),
+                        Err(msg) => (msg, Instant::now(), 3.5),
+                    }
+                });
+            }
         }
         while let Ok(s) = self.rx.try_recv() {
             self.on_snapshot(&ctx, s);
@@ -1441,6 +1485,30 @@ impl eframe::App for App {
             }
         }
 
+        // Pratinjau file .lrc yang sedang digantung di atas overlay.
+        if drop_hover && !game_hiding && !self.hidden {
+            let rect = ui.max_rect();
+            let painter = ui.painter();
+            painter.rect_filled(
+                rect,
+                16.0,
+                Color32::from_rgba_unmultiplied(0x18, 0x1a, 0x21, 200),
+            );
+            painter.rect_stroke(
+                rect.shrink(6.0),
+                12.0,
+                egui::Stroke::new(2.0, MINT),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "Lepaskan untuk memakai .lrc ini",
+                FontId::new(16.0, egui::FontFamily::Name(SEMI.into())),
+                MINT,
+            );
+        }
+
         // Hover dipantau dari kursor OS, jadi tetap butuh repaint walau musik
         // diam. 30 fps cukup untuk lirik/karaoke; saat jeda dan chrome
         // tersembunyi turun ke 10 fps supaya overlay diam hemat CPU. Saat
@@ -1457,6 +1525,7 @@ impl eframe::App for App {
             || show_chrome
             || chrome_animating
             || fade_running
+            || drop_hover
             || self.toast.is_some()
             || self.menu.is_some()
         {
@@ -1709,6 +1778,18 @@ mod tests {
         let mid = panel_scale(242.0);
         assert!(mid < 0.9 && mid > 0.7);
         assert!(panel_scale(120.0) >= 0.72);
+    }
+
+    #[test]
+    fn first_lrc_path_picks_first_lrc_case_insensitively() {
+        let paths = [
+            std::path::PathBuf::from("sampul.png"),
+            std::path::PathBuf::from("lagu.LRC"),
+            std::path::PathBuf::from("lain.lrc"),
+        ];
+        assert_eq!(first_lrc_path(&paths), Some(paths[1].as_path()));
+        assert_eq!(first_lrc_path(&paths[..1]), None);
+        assert_eq!(first_lrc_path(&[]), None);
     }
 
     #[test]
