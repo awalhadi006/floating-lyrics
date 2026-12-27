@@ -112,6 +112,70 @@ impl Config {
     }
 }
 
+/// Preset tampilan satu klik: kombinasi setelan yang sudah ada, tanpa
+/// field config tersendiri. Preset aktif dideteksi dari isi config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    Fokus,
+    Kerja,
+    Santai,
+}
+
+impl Preset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::Fokus => "Fokus",
+            Preset::Kerja => "Kerja",
+            Preset::Santai => "Santai",
+        }
+    }
+
+    pub fn apply(self, cfg: &mut Config) {
+        match self {
+            // Karaoke satu baris + bersih tanpa chrome.
+            Preset::Fokus => {
+                cfg.karaoke = true;
+                cfg.clear_mode = true;
+            }
+            // Biasa tiga baris, panel redup supaya tidak mengganggu kerja.
+            Preset::Kerja => {
+                cfg.karaoke = false;
+                cfg.clear_mode = false;
+                cfg.lines_shown = 3;
+                cfg.bg_opacity = 0.6;
+            }
+            // Biasa dua baris, font besar untuk ikut bernyanyi.
+            Preset::Santai => {
+                cfg.karaoke = false;
+                cfg.clear_mode = false;
+                cfg.lines_shown = 2;
+                cfg.bg_opacity = 0.95;
+                cfg.font_size = 54.0;
+            }
+        }
+    }
+
+    pub fn active(cfg: &Config) -> Option<Preset> {
+        if cfg.bar_mode {
+            return None;
+        }
+        if cfg.karaoke && cfg.clear_mode {
+            Some(Preset::Fokus)
+        } else if !cfg.karaoke && !cfg.clear_mode && cfg.lines_shown == 3 && (cfg.bg_opacity - 0.6).abs() < 0.01 {
+            Some(Preset::Kerja)
+        } else if !cfg.karaoke
+            && !cfg.clear_mode
+            && cfg.lines_shown == 2
+            && (cfg.bg_opacity - 0.95).abs() < 0.01
+            && (cfg.font_size - 54.0).abs() < 0.01
+        {
+            Some(Preset::Santai)
+        } else {
+            None
+        }
+    }
+}
+
 pub type FileMap = std::collections::BTreeMap<String, String>;
 
 /// Isi berkas backup versi 1 (lihat `docs/superpowers/plans/2026-12-22-task4-backup-prune.md`).
@@ -180,6 +244,34 @@ fn dirs_config() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presets_apply_their_settings_and_are_detected() {
+        let mut c = Config::default();
+        assert_eq!(Preset::active(&c), None);
+
+        Preset::Fokus.apply(&mut c);
+        assert!(c.karaoke && c.clear_mode);
+        assert_eq!(Preset::active(&c), Some(Preset::Fokus));
+
+        Preset::Kerja.apply(&mut c);
+        assert!(!c.karaoke && !c.clear_mode);
+        assert_eq!(c.lines_shown, 3);
+        assert_eq!(c.bg_opacity, 0.6);
+        assert_eq!(Preset::active(&c), Some(Preset::Kerja));
+
+        Preset::Santai.apply(&mut c);
+        assert!(!c.karaoke && !c.clear_mode);
+        assert_eq!(c.font_size, 54.0);
+        assert_eq!(Preset::active(&c), Some(Preset::Santai));
+
+        // Manual tweak removes the match; bar mode never counts as a preset.
+        c.font_size = 42.0;
+        assert_eq!(Preset::active(&c), None);
+        Preset::Fokus.apply(&mut c);
+        c.bar_mode = true;
+        assert_eq!(Preset::active(&c), None);
+    }
 
     #[test]
     fn default_roundtrips_through_json() {

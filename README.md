@@ -38,6 +38,7 @@ Ambil `floating-lyrics.exe` dari [**Releases**](https://github.com/awalhadi006/f
 - **Personalisasi** — warna teks, font, jumlah baris, opasitas latar (slider), latar di belakang teks.
 - **Mode bersih** — hanya lirik, tanpa header/footer/latar.
 - **Mode bilah** — strip satu baris lirik di tepi bawah layar (`B`); klik-kanan untuk keluar.
+- **Preset tampilan** — Fokus (karaoke + bersih), Kerja (3 baris, panel redup), Santai (font besar) dalam satu klik dari menu.
 - **Klik tembus** — body lirik meneruskan klik ke aplikasi di bawahnya.
 - **Drag-and-drop `.lrc`** — jatuhkan file `.lrc` ke overlay untuk dipakai lagu yang sedang diputar.
 - **Pilih sumber** — pakai sesi pemutar tertentu bila ada beberapa aplikasi musik aktif.

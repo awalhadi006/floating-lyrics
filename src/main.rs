@@ -620,6 +620,7 @@ enum MenuSub {
     Color,
     Font,
     Rows,
+    Preset,
 }
 
 

@@ -1252,6 +1252,38 @@ impl App {
                             self.set_bar_mode(ctx, on);
                             close = true;
                         }
+                        // Preset adalah kombinasi setelan; tidak ada field
+                        // sendiri. Submenu mengikuti pola Warna/Font/Baris.
+                        let preset_active = config::Preset::active(&self.cfg);
+                        let preset_hint = preset_active
+                            .map(|p| p.label())
+                            .unwrap_or("—");
+                        if menu_row(ui, "Preset tampilan", Some((preset_hint, DIM)), false) {
+                            self.menu_sub = if self.menu_sub == Some(MenuSub::Preset) {
+                                None
+                            } else {
+                                Some(MenuSub::Preset)
+                            };
+                        }
+                        if self.menu_sub == Some(MenuSub::Preset) {
+                            for p in [
+                                config::Preset::Fokus,
+                                config::Preset::Kerja,
+                                config::Preset::Santai,
+                            ] {
+                                let hint = (preset_active == Some(p)).then_some(("✓", MINT));
+                                if menu_row(ui, &format!("    {}", p.label()), hint, false) {
+                                    // Preset berlaku untuk window biasa;
+                                    // bilah dikembalikan ke geometri semula.
+                                    if self.cfg.bar_mode {
+                                        self.set_bar_mode(ctx, false);
+                                    }
+                                    p.apply(&mut self.cfg);
+                                    self.cfg.save();
+                                    close = true;
+                                }
+                            }
+                        }
                         menu_sep(ui);
 
                         if menu_row(ui, "Perbesar font", Some(("Ctrl+=", DIM)), false) {
