@@ -154,7 +154,7 @@ pub(super) fn dedup_hits(mut hits: Vec<SearchHit>) -> Vec<SearchHit> {
     hits
 }
 
-/// Satu hasil pencarian: judul + artis Â· album Â· sumber Â· skor, durasi, badge jenis lirik.
+/// Satu hasil pencarian: judul + artis · album · sumber · skor, durasi, badge jenis lirik.
 pub(super) fn search_row(ui: &mut egui::Ui, hit: &SearchHit, selected: bool) -> egui::Response {
     let rec = &hit.rec;
     let (rect, resp) =
@@ -229,7 +229,7 @@ pub(super) fn search_row(ui: &mut egui::Ui, hit: &SearchHit, selected: bool) -> 
     if !rec.album_name.is_empty() {
         sub_parts.push(rec.album_name.clone());
     }
-    let sub = sub_parts.join(" Â· ");
+    let sub = sub_parts.join(" · ");
     painter.text(
         egui::pos2(rect.left() + 12.0, rect.center().y + 11.0),
         Align2::LEFT_CENTER,
@@ -489,7 +489,7 @@ impl App {
                 ("YouTube Music", lyrics::search_youtube_music),
                 ("KuGou", lyrics::search_kugou),
             ];
-            // Langkah = sumber Ã— variasi kueri (+1 LRCMux), dicari berurutan
+            // Langkah = sumber × variasi kueri (+1 LRCMux), dicari berurutan
             // supaya bisa melapor progres dan berhenti di antara langkah.
             let total = sources.len() * queries.len().max(1) + 1;
             let mut step = 0;
@@ -502,7 +502,7 @@ impl App {
                     seq,
                     step,
                     total,
-                    label: format!("LRCMux Â· {q_title} {q_artist}"),
+                    label: format!("LRCMux · {q_title} {q_artist}"),
                 });
                 if let Some(recs) = lyrics::search_lrcmux(&q_title, &q_artist) {
                     got_any = true;
@@ -524,7 +524,7 @@ impl App {
                         seq,
                         step,
                         total,
-                        label: format!("{label} Â· {q}"),
+                        label: format!("{label} · {q}"),
                     });
                     if let Some(recs) = search(q) {
                         got_any = true;
@@ -817,9 +817,9 @@ impl App {
                 let status = if self.search_win.busy {
                     match &self.search_win.progress {
                         Some((label, step, total, start)) => {
-                            format!("Mencariâ€¦ {label} Â· {step}/{total} Â· {:.0}s", start.elapsed().as_secs_f32())
+                            format!("Mencari… {label} · {step}/{total} · {:.0}s", start.elapsed().as_secs_f32())
                         }
-                        None => "Mencariâ€¦".to_string(),
+                        None => "Mencari…".to_string(),
                     }
                 } else if self.search_win.failed {
                     "Gagal menghubungi sumber lirik".to_string()
@@ -967,7 +967,7 @@ impl App {
                                     Vec::new()
                                 }
                                 _ => {
-                                    notice = Some(format!("Mengambil lirik {}â€¦", h.source));
+                                    notice = Some(format!("Mengambil lirik {}…", h.source));
                                     Vec::new()
                                 }
                             }
@@ -1022,7 +1022,7 @@ impl App {
                 let detected = self
                     .current
                     .as_ref()
-                    .map(|k| format!("Terdeteksi dari SMTC: {} â€” {}", k.title, k.artist))
+                    .map(|k| format!("Terdeteksi dari SMTC: {} — {}", k.title, k.artist))
                     .unwrap_or_else(|| "Belum ada lagu terdeteksi".to_string());
                 let plain_only = selected_plain_only(&self.search_win);
                 let can_apply = hit_can_apply(&self.search_win, self.search_win.selected);
@@ -1064,7 +1064,7 @@ impl App {
                 let pending = self.search_win.pending_apply.is_some()
                     && self.search_win.pending_apply == self.search_win.selected;
                 let apply_label = if pending {
-                    "Mengambil lirikâ€¦"
+                    "Mengambil lirik…"
                 } else if plain_only {
                     "Sinkronkan"
                 } else {

@@ -233,10 +233,10 @@ fn clip_text(ui: &egui::Ui, text: &str, size: f32, strong: bool, max_w: f32) -> 
         return text.to_string();
     }
     let mut s = text.to_string();
-    while !s.is_empty() && text_w(ui, &format!("{s}â€¦"), size, strong) > max_w {
+    while !s.is_empty() && text_w(ui, &format!("{s}…"), size, strong) > max_w {
         s.pop();
     }
-    format!("{}â€¦", s.trim_end())
+    format!("{}…", s.trim_end())
 }
 
 fn mmss(secs: f64) -> String {
@@ -524,7 +524,7 @@ impl PanelState {
 
     fn copy(self) -> (&'static str, &'static str) {
         match self {
-            Self::Loading => ("Mencari lirikâ€¦", "Menghubungi LRCLIB untuk lagu ini."),
+            Self::Loading => ("Mencari lirik…", "Menghubungi LRCLIB untuk lagu ini."),
             Self::Missing => (
                 "Lirik tidak ditemukan",
                 "Lagu ini belum ada di LRCLIB. Coba cari dengan judul lain, atau buka file .lrc sendiri.",
@@ -565,7 +565,7 @@ struct App {
     /// Menu dihitung per frame; frame pertama dipakai untuk menunggu fokus.
     menu_frames: u32,
     /// Waktu menu terakhir ditutup karena kehilangan fokus (bukan Esc/klik).
-    /// Klik pada tombol â‹® tepat setelahnya adalah bagian dari aksi tutup itu
+    /// Klik pada tombol ⋮ tepat setelahnya adalah bagian dari aksi tutup itu
     /// sendiri, jadi diabaikan supaya menu tidak langsung terbuka lagi.
     menu_closed_at: Option<Instant>,
     /// Tinggi isi menu hasil pengukuran frame lalu (window mengikutinya).
@@ -945,7 +945,7 @@ impl App {
         self.cfg.save();
     }
 
-    /// Atur offset supaya baris ber-at_ms ini mulai sekarang; clamp Â±30 dtk.
+    /// Atur offset supaya baris ber-at_ms ini mulai sekarang; clamp ±30 dtk.
     fn calibrate_to(&mut self, at_ms: i64) {
         let now_ms = self.clock.now(Instant::now()).as_millis() as i64;
         self.cfg.offset_ms = calibrate_offset(now_ms, at_ms);
@@ -1101,7 +1101,7 @@ impl App {
             Some(backup) => {
                 self.import_armed = Some((Instant::now(), backup));
                 self.toast = Some((
-                    "backup valid â€” impor menimpa lirik yang sama, file lain tetap; klik \"Impor backup\" lagi".into(),
+                    "backup valid — impor menimpa lirik yang sama, file lain tetap; klik \"Impor backup\" lagi".into(),
                     Instant::now(),
                     4.0,
                 ));
@@ -1129,7 +1129,7 @@ impl App {
         self.level_applied = false;
         self.retry_lookup(ctx);
         self.toast = Some((
-            format!("backup diimpor Â· {cache} cache, {manual} manual"),
+            format!("backup diimpor · {cache} cache, {manual} manual"),
             Instant::now(),
             3.0,
         ));
@@ -1409,7 +1409,7 @@ impl eframe::App for App {
                     match res {
                         Ok(Some(rel)) => {
                             self.toast = Some((
-                                format!("Versi v{} tersedia â€” buka menu", rel.version),
+                                format!("Versi v{} tersedia — buka menu", rel.version),
                                 Instant::now(),
                                 4.0,
                             ));
@@ -1816,7 +1816,7 @@ mod tests {
     fn cancel_done_clears_busy_and_progress() {
         let mut w = SearchWin::default();
         w.busy = true;
-        w.progress = Some(("LRCLIB Â· q".into(), 1, 8, Instant::now()));
+        w.progress = Some(("LRCLIB · q".into(), 1, 8, Instant::now()));
         // Thread batal mengirim Done tanpa hasil; busy berhenti, progres hilang.
         let _ = apply_search_msg(&mut w, 7, SearchMsg::Done { seq: 7, hits: None });
         assert!(!w.busy);

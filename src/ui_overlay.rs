@@ -341,7 +341,7 @@ impl App {
         for i in 0..3usize {
             let x = center.x + (i as f32 - 1.0) * step;
             // Semua titik searah (naik bersama, turun bersama) tapi diberi
-            // jeda fase kecil berurutan kiri â†’ tengah â†’ kanan agar bergelombang.
+            // jeda fase kecil berurutan kiri → tengah → kanan agar bergelombang.
             let y = center.y - (t * 4.0 - i as f32 * 0.9).sin() * size * 0.16;
             self.draw_text_wrapped(
                 ui,
@@ -469,7 +469,7 @@ impl App {
                         PanelState::Missing.copy().0.to_string()
                     } else {
                         let artist = clean_artist(&self.snap.artist)
-                            .map(|a| format!(" â€” {a}"))
+                            .map(|a| format!(" — {a}"))
                             .unwrap_or_default();
                         format!(
                             "{}{}",
@@ -481,7 +481,7 @@ impl App {
                         )
                     }
                 } else {
-                    "waiting for mediaâ€¦".to_string()
+                    "waiting for media…".to_string()
                 };
             }
         }
@@ -756,7 +756,7 @@ impl App {
             let artist = if k.artist.is_empty() {
                 String::new()
             } else {
-                format!(" â€” {}", k.artist)
+                format!(" — {}", k.artist)
             };
             clip_text(
                 ui,
@@ -768,7 +768,7 @@ impl App {
         });
 
         let labels: &[&str] = match state {
-            PanelState::Missing => &["Cari manual", "Buka file .lrcâ€¦"],
+            PanelState::Missing => &["Cari manual", "Buka file .lrc…"],
             PanelState::Failed => &["Coba lagi", "Cari manual"],
             PanelState::Loading => &[],
         };

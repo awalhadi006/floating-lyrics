@@ -74,7 +74,7 @@ impl App {
             .as_ref()
             .map(|k| match k.artist.as_str() {
                 "" => k.title.clone(),
-                a => format!("{} â€” {}", k.title, a),
+                a => format!("{} — {}", k.title, a),
             })
             .unwrap_or_else(|| "Tanpa lagu aktif".into());
         self.sync_win = SyncWin {
@@ -237,7 +237,7 @@ impl App {
 
                 // Status bar + hint
                 let status = format!(
-                    "{} dari {} baris Â· posisi {:02}:{:02}.{:02}",
+                    "{} dari {} baris · posisi {:02}:{:02}.{:02}",
                     self.sync_win.stamps.iter().filter(|s| s.is_some()).count(),
                     total,
                     self.position().as_secs() / 60,
@@ -254,7 +254,7 @@ impl App {
                 painter.text(
                     egui::pos2(rect.right() - 16.0, head.bottom() + 22.0),
                     Align2::RIGHT_CENTER,
-                    "Spasi stempel Â· Backspace undo Â· Enter simpan Â· Esc batal",
+                    "Spasi stempel · Backspace undo · Enter simpan · Esc batal",
                     FontId::proportional(12.0),
                     DIM,
                 );

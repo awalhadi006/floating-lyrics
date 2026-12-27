@@ -14,7 +14,7 @@ pub(super) struct EditorWin {
     pub(super) dirty: bool,
     /// Kapan terakhir teks berubah; draft ditulis setelah jeda 800 ms.
     pub(super) draft_at: Option<Instant>,
-    /// Ketukan pertama Esc/âœ• saat ada perubahan belum disimpan.
+    /// Ketukan pertama Esc/✕ saat ada perubahan belum disimpan.
     pub(super) close_armed_at: Option<Instant>,
     pub(super) error: Option<String>,
     /// Teks biasa (tanpa timestamp) siap dikirim ke Tap Sinkron.
@@ -74,7 +74,7 @@ pub(super) fn track_label(k: &TrackKey) -> String {
     if k.artist.is_empty() {
         k.title.clone()
     } else {
-        format!("{} â€” {}", k.title, k.artist)
+        format!("{} — {}", k.title, k.artist)
     }
 }
 impl App {
@@ -327,7 +327,7 @@ impl App {
                 painter.text(
                     egui::pos2(rect.right() - 16.0, head.bottom() + 22.0),
                     Align2::RIGHT_CENTER,
-                    "Ctrl+Enter simpan Â· Esc tutup Â· draft otomatis",
+                    "Ctrl+Enter simpan · Esc tutup · draft otomatis",
                     FontId::proportional(12.0),
                     DIM,
                 );
@@ -369,7 +369,7 @@ impl App {
                                         .text_color(FG)
                                         .hint_text(
                                             egui::RichText::new(
-                                                "Tempel lirik LRC ([mm:ss.xx] baris) atau teks biasaâ€¦",
+                                                "Tempel lirik LRC ([mm:ss.xx] baris) atau teks biasa…",
                                             )
                                             .size(13.5)
                                             .color(DIM),
@@ -489,7 +489,7 @@ impl App {
                         } else {
                             self.editor.close_armed_at = Some(Instant::now());
                             self.editor.error = Some(
-                                "Ada perubahan belum disimpan. Tekan Esc atau âœ• lagi untuk menutup."
+                                "Ada perubahan belum disimpan. Tekan Esc atau ✕ lagi untuk menutup."
                                     .into(),
                             );
                             if close_requested {
